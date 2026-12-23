@@ -78,7 +78,7 @@ def get_oracle_credentials(service: str = "fma_oracle_afsc", username: str | Non
     return MaskedCredential(username=resolved_user, _password=pwd)
 
 
-def create_oracle_odbc_connection(dsn: str = "AFSC", service: str = "fma_oracle_afsc", username: str | None = None) -> Any:
+def create_oracle_odbc_connection(dsn: str = "afsc", service: str = "fma_oracle_afsc", username: str | None = None) -> Any:
     """Open an ODBC connection (via pyodbc) using Windows Credential Manager."""
     require_confidential_mode()
     try:

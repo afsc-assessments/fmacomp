@@ -27,11 +27,15 @@ fma_require_confidential_mode <- function() {
 
 #' Connect to Oracle / ODBC using credentials stored in Windows Credential Manager
 #'
-#' @param service Keyring service name (e.g. "fma_oracle_afsc" or "fma_oracle_akfin")
-#' @param dsn ODBC Data Source Name configured in Windows ODBC Administrator
-#' @param username Optional DB username; if NULL, looked up from keyring::key_list(service)
+#' Passwords are passed inline to DBI::dbConnect() and NEVER assigned to variables
+#' in .GlobalEnv (preventing exposure in the RStudio/Positron Environment pane or .RData).
+#'
+#' @param service Keyring service name (e.g. "afsc" or "akfin")
+#' @param dsn ODBC Data Source Name configured in Windows ODBC Administrator (defaults to `service`)
+#' @param username Optional explicit DB username; if NULL, looked up via `keyring::key_list(service)$username[key_index]`
+#' @param key_index Index into `keyring::key_list(service)$username` when multiple accounts exist (e.g. 2L for "afsc", 1L for "akfin")
 #' @return A DBI connection object (call DBI::dbDisconnect(con) when finished)
-fma_connect_oracle <- function(service = "fma_oracle_afsc", dsn = "AFSC", username = NULL) {
+fma_connect_oracle <- function(service = "afsc", dsn = service, username = NULL, key_index = 1L) {
   fma_require_confidential_mode()
 
   if (!requireNamespace("keyring", quietly = TRUE)) {
@@ -43,22 +47,31 @@ fma_connect_oracle <- function(service = "fma_oracle_afsc", dsn = "AFSC", userna
 
   if (is.null(username)) {
     keys <- keyring::key_list(service = service)
-    if (nrow(keys) == 0) {
+    if (nrow(keys) < key_index) {
       stop(
-        "No credentials found in Windows Credential Manager for service '", service, "'. ",
-        "Run scripts/setup_credentials.R in an interactive R session first.",
+        "Keyring service '", service, "' has ", nrow(keys),
+        " entry/entries, so key_index = ", key_index, " was not found.",
         call. = FALSE
       )
     }
-    username <- keys$username[[1]]
+    username <- keys$username[[key_index]]
   }
 
   DBI::dbConnect(
     odbc::odbc(),
-    dsn = dsn,
+    dsn,
     UID = username,
     PWD = keyring::key_get(service = service, username = username)
   )
+}
+
+#' Convenience wrappers matching existing local 'afsc' (entry 2) and 'akfin' (entry 1) keyrings
+fma_connect_afsc <- function(key_index = 2L, username = NULL) {
+  fma_connect_oracle(service = "afsc", dsn = "afsc", username = username, key_index = key_index)
+}
+
+fma_connect_akfin <- function(key_index = 1L, username = NULL) {
+  fma_connect_oracle(service = "akfin", dsn = "akfin", username = username, key_index = key_index)
 }
 
 #' Resolve a file path in either data/synthetic/ or data/confidential/
