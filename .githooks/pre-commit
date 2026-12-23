@@ -1,0 +1,4 @@
+#!/bin/sh
+# Git pre-commit hook: blocks confidential FMA data files and hardcoded credentials
+py -3 scripts/git_pre_commit_check.py
+exit $?

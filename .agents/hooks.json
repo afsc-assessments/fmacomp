@@ -1,0 +1,17 @@
+{
+  "fma-confidentiality-gate": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py -3 ./hooks/security_gate.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

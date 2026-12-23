@@ -1,0 +1,55 @@
+# =============================================================================
+# Gemini Exclusion Rules (.geminiignore)
+# Mirrors .antigravityignore for compatibility across Gemini/Antigravity tools.
+# =============================================================================
+
+data/confidential/
+data/confidential/**
+data/raw/
+data/raw/**
+data/cache/
+data/cache/**
+outputs/confidential/
+outputs/confidential/**
+Downloads/
+Downloads/**
+
+.env
+.env.*
+!.env.example
+.Renviron
+.Renviron.*
+.Rprofile.local
+*.pem
+*.key
+*.pfx
+*.p12
+*.sso
+cwallet.sso
+ewallet.p12
+tnsnames.ora
+sqlnet.ora
+odbc.ini
+
+.RData
+.Rdata
+.Rhistory
+*.rds
+*.RDS
+*.rda
+*.parquet
+*.feather
+*.arrow
+*.sqlite
+*.sqlite3
+*.db
+*.duckdb
+*.pkl
+*.pickle
+*.xlsx
+*.xls
+logs/
+*.log
+
+!data/synthetic/
+!data/synthetic/**

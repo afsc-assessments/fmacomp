@@ -1,0 +1,60 @@
+# =============================================================================
+# Antigravity Agent Exclusion Rules (.antigravityignore)
+# Blocks AI indexing and file-traversal from reading confidential FMA data
+# or local credential / session files.
+# =============================================================================
+
+# Confidential data & outputs
+data/confidential/
+data/confidential/**
+data/raw/
+data/raw/**
+data/cache/
+data/cache/**
+outputs/confidential/
+outputs/confidential/**
+Downloads/
+Downloads/**
+
+# Credentials, env files, & Oracle wallets
+.env
+.env.*
+!.env.example
+.Renviron
+.Renviron.*
+.Rprofile.local
+*.pem
+*.key
+*.pfx
+*.p12
+*.sso
+cwallet.sso
+ewallet.p12
+tnsnames.ora
+sqlnet.ora
+odbc.ini
+
+# R/Python memory dumps & histories (may contain cached observer rows or commands)
+.RData
+.Rdata
+.Rhistory
+*.rds
+*.RDS
+*.rda
+*.parquet
+*.feather
+*.arrow
+*.sqlite
+*.sqlite3
+*.db
+*.duckdb
+*.pkl
+*.pickle
+*.xlsx
+*.xls
+logs/
+*.log
+
+# Allow safe synthetic data for AI-assisted app development
+!data/synthetic/
+!data/synthetic/**
