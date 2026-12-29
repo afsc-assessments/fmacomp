@@ -1,0 +1,37 @@
+Package: fmacomp
+Type: Package
+Title: Catch-Weighted Fishery Length and Age Compositions with Bootstrap ISS
+Version: 0.1.0
+Authors@R: person(
+    given = "Steve",
+    family = "Barbeaux",
+    email = "steve.barbeaux@noaa.gov",
+    role = c("aut", "cre"),
+    comment = "NOAA Fisheries, Alaska Fisheries Science Center"
+  )
+Description: Constructs catch-representative North Pacific fishery length
+    compositions, hierarchical Age-Length Key (ALK) marginal age compositions,
+    and 3-stage hierarchical bootstrap Input Sample Sizes (ISS) from NOAA
+    Alaska Fisheries Science Center (AFSC) Fisheries Monitoring and Analysis
+    (FMA) observer data and AKFIN Catch Accounting databases. Includes OS
+    keyring database authentication helpers and Magnuson-Stevens Act
+    Rule-of-Three confidentiality screening utilities.
+License: CC0
+Encoding: UTF-8
+Depends:
+    R (>= 4.1.0)
+Imports:
+    data.table,
+    DBI,
+    keyring,
+    lubridate,
+    odbc,
+    stats,
+    tools,
+    utils
+Suggests:
+    arrow,
+    knitr,
+    rmarkdown
+Roxygen: list(markdown = TRUE)
+Config/roxygen2/version: 8.0.0

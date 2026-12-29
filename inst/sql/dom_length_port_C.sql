@@ -6,6 +6,7 @@ SELECT
     obsint.debriefed_length.haul_offload_date AS HDAY,
     obsint.debriefed_length.cruise,
     obsint.debriefed_length.permit,
+    obsint.debriefed_length.vessel,
      CASE 
         WHEN obsint.debriefed_length.gear in (1,2,3,4) 
         THEN 'TRW'
@@ -27,14 +28,14 @@ SELECT
     END AS sex,
     obsint.debriefed_length.length,
     obsint.debriefed_length.frequency AS SUM_FREQUENCY,
-    norpac_views.atl_landing_mgm_id_mv.round_weight_metric_tons AS TONS_LANDED,
+    norpac_views.atl_landing_mgm_id.round_weight_metric_tons AS TONS_LANDED,
     '0' AS NUMB,
     'DOMESTIC PORT' AS SOURCE
 FROM
-    norpac_views.atl_landing_mgm_id_mv
-    INNER JOIN obsint.debriefed_length ON obsint.debriefed_length.landing_report_id = norpac_views.atl_landing_mgm_id_mv.report_id
+    norpac_views.atl_landing_mgm_id
+    INNER JOIN obsint.debriefed_length ON obsint.debriefed_length.landing_report_id = norpac_views.atl_landing_mgm_id.report_id
 WHERE
-    norpac_views.atl_landing_mgm_id_mv.species_group_code 
+    norpac_views.atl_landing_mgm_id.species_group_code 
     -- insert catch_species
     AND obsint.debriefed_length.species
     -- insert species

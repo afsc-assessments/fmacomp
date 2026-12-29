@@ -2,6 +2,8 @@ SELECT
     norpac.debriefed_age.year,
     to_char(norpac.debriefed_age.haul_offload_date,'MM') as MONTH,
     norpac.debriefed_age.species,
+    norpac.debriefed_age.cruise,
+    norpac.debriefed_age.vessel,
     CASE
         WHEN norpac.debriefed_age.gear IN (
             1,

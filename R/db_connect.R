@@ -1,11 +1,24 @@
 # =============================================================================
-# R/db_connect.R — Secure FMA Database & Extract Access
-# =============================================================================
-# Routes automatically between:
-#   - FMA_DATA_MODE = "synthetic"    -> safe mock data in data/synthetic/ (default)
-#   - FMA_DATA_MODE = "confidential" -> live Oracle/ODBC or data/confidential/
+# Package: fmacomp
+# File: R/db_connect.R
+# Author: Steve Barbeaux (NOAA Fisheries, Alaska Fisheries Science Center)
+# License: CC0-1.0 (U.S. Government Public Domain)
+#
+# Disclaimer: This repository is a scientific product and is not official
+# communication of the National Oceanic and Atmospheric Administration, or the
+# United States Department of Commerce. All NOAA GitHub project code is provided
+# on an "as is" basis and the user assumes responsibility for its use.
 # =============================================================================
 
+#' Get Active FMA Data Security Mode
+#'
+#' Reads the `FMA_DATA_MODE` environment variable (`"synthetic"` by default, or
+#' `"confidential"` when enabled explicitly in a local interactive R session).
+#'
+#' @return Character scalar: `"synthetic"` or `"confidential"`.
+#' @export
+#' @examples
+#' fma_get_mode()
 fma_get_mode <- function() {
   mode <- tolower(trimws(Sys.getenv("FMA_DATA_MODE", unset = "synthetic")))
   if (!mode %in% c("synthetic", "confidential")) {
@@ -14,27 +27,53 @@ fma_get_mode <- function() {
   mode
 }
 
+#' Assert Confidential Data Mode Is Enabled
+#'
+#' Internal guard ensuring live Oracle queries cannot execute accidentally while
+#' `FMA_DATA_MODE = "synthetic"`.
+#'
+#' @return Invisibly returns `TRUE` when `FMA_DATA_MODE == "confidential"`;
+#'   otherwise throws an informative error.
+#' @keywords internal
 fma_require_confidential_mode <- function() {
   if (fma_get_mode() != "confidential") {
     stop(
       "Live database access is disabled while FMA_DATA_MODE='synthetic'. ",
-      "In your local interactive R session (outside AI tools), run:\n",
+      "In your local interactive R session, run:\n",
       "  Sys.setenv(FMA_DATA_MODE = 'confidential')",
       call. = FALSE
     )
   }
+  invisible(TRUE)
 }
 
-#' Connect to Oracle / ODBC using credentials stored in Windows Credential Manager
+#' Connect to an Oracle / ODBC Database Using OS Keyring Credentials
 #'
-#' Passwords are passed inline to DBI::dbConnect() and NEVER assigned to variables
-#' in .GlobalEnv (preventing exposure in the RStudio/Positron Environment pane or .RData).
+#' Authenticates to an Oracle ODBC Data Source Name (`dsn`) by retrieving
+#' credentials directly from the operating system credential store via
+#' `keyring::key_get()`. Passwords are passed inline to [DBI::dbConnect()] so
+#' plaintext password variables never persist in `.GlobalEnv` or `.RData`.
 #'
-#' @param service Keyring service name (e.g. "afsc" or "akfin")
-#' @param dsn ODBC Data Source Name configured in Windows ODBC Administrator (defaults to `service`)
-#' @param username Optional explicit DB username; if NULL, looked up via `keyring::key_list(service)$username[key_index]`
-#' @param key_index Index into `keyring::key_list(service)$username` when multiple accounts exist (e.g. 2L for "afsc", 1L for "akfin")
-#' @return A DBI connection object (call DBI::dbDisconnect(con) when finished)
+#' @param service Character scalar naming the `keyring` service entry (e.g.,
+#'   `"afsc"` or `"akfin"`).
+#' @param dsn Character scalar naming the ODBC Data Source Name configured in
+#'   ODBC Data Source Administrator. Defaults to `service`.
+#' @param username Optional explicit database username. When `NULL`, looked up
+#'   from `keyring::key_list(service)$username[key_index]`.
+#' @param key_index Integer index into `keyring::key_list(service)$username`
+#'   when multiple accounts are stored under `service` (default `1L`).
+#'
+#' @return An active `DBIConnection` object. Disconnect with `DBI::dbDisconnect()`
+#'   when finished.
+#' @export
+#' @examples
+#' \dontrun{
+#' Sys.setenv(FMA_DATA_MODE = "confidential")
+#' afsc  <- fma_connect_afsc()
+#' akfin <- fma_connect_akfin()
+#' DBI::dbDisconnect(afsc)
+#' DBI::dbDisconnect(akfin)
+#' }
 fma_connect_oracle <- function(service = "afsc", dsn = service, username = NULL, key_index = 1L) {
   fma_require_confidential_mode()
 
@@ -65,19 +104,30 @@ fma_connect_oracle <- function(service = "afsc", dsn = service, username = NULL,
   )
 }
 
-#' Convenience wrappers matching existing local 'afsc' (entry 2) and 'akfin' (entry 1) keyrings
-fma_connect_afsc <- function(key_index = 2L, username = NULL) {
+#' @rdname fma_connect_oracle
+#' @export
+fma_connect_afsc <- function(key_index = 1L, username = NULL) {
   fma_connect_oracle(service = "afsc", dsn = "afsc", username = username, key_index = key_index)
 }
 
+#' @rdname fma_connect_oracle
+#' @export
 fma_connect_akfin <- function(key_index = 1L, username = NULL) {
   fma_connect_oracle(service = "akfin", dsn = "akfin", username = username, key_index = key_index)
 }
 
-#' Resolve a file path in either data/synthetic/ or data/confidential/
+#' Resolve a Relative File Path Inside `data/synthetic/` or `data/confidential/`
 #'
-#' @param filename Relative file name (e.g. "mock_summary.rds" or "synthetic_mock_summary.rds")
-#' @param mode Defaults to fma_get_mode()
+#' @param filename Relative file name (e.g., `"mock_summary.rds"`). Path
+#'   traversal (`..`) and absolute paths are rejected.
+#' @param mode Data mode (`"synthetic"` or `"confidential"`), defaulting to
+#'   [fma_get_mode()].
+#'
+#' @return Character scalar giving the relative path under `data/synthetic/` or
+#'   `data/confidential/`.
+#' @export
+#' @examples
+#' fma_data_path("mock_summary.rds", mode = "synthetic")
 fma_data_path <- function(filename, mode = fma_get_mode()) {
   if (grepl("\\.\\.", filename) || grepl("^[/\\\\]", filename)) {
     stop("filename must be a relative path inside the data directory.", call. = FALSE)
@@ -90,7 +140,15 @@ fma_data_path <- function(filename, mode = fma_get_mode()) {
   file.path(base_dir, filename)
 }
 
-#' Load a local dataset extract (.rds, .parquet, .csv) according to FMA_DATA_MODE
+#' Load a Local Data Extract According to `FMA_DATA_MODE`
+#'
+#' Reads `.rds`, `.csv`, or `.parquet` extracts from `data/synthetic/` (default)
+#' or `data/confidential/` (when `mode = "confidential"`).
+#'
+#' @inheritParams fma_data_path
+#'
+#' @return A `data.frame` (or R object stored in `.rds`).
+#' @export
 fma_load_extract <- function(filename, mode = fma_get_mode()) {
   path <- fma_data_path(filename, mode = mode)
   if (!file.exists(path)) {

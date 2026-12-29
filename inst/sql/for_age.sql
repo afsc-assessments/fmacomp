@@ -2,6 +2,8 @@ SELECT
     norpac.foreign_age.year,
     to_char(norpac.foreign_haul.dt,'MM') as MONTH,
     norpac.foreign_age.species,
+    norpac.foreign_age.cruise,
+    norpac.foreign_age.vessel,
     CASE
         WHEN norpac.foreign_fishing_operation.vessel_type_code IN (
             1,

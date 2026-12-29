@@ -1,0 +1,837 @@
+---
+title: "Technical Documentation: `FMA_ISS`"
+subtitle: "Catch-Weighted Fishery Length & Age Compositions and 3-Stage Bootstrap Input Sample Sizes for Stock Assessment"
+author: "AFSC Stock Assessment & FMA Observer Data Pipeline"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float:
+      collapsed: false
+      smooth_scroll: true
+    toc_depth: 3
+    number_sections: true
+    theme: flatly
+    highlight: tango
+    code_folding: show
+    mathjax: null
+    pandoc_args: ["--mathml"]
+---
+
+```{css, echo=FALSE}
+body {
+  font-size: 15.5px;
+  line-height: 1.62;
+  color: #222831;
+}
+h1, h2, h3 {
+  color: #1b365d;
+  font-weight: 600;
+}
+h1.title {
+  font-size: 2.05em;
+  border-bottom: 3px solid #1b365d;
+  padding-bottom: 10px;
+}
+h3.subtitle {
+  color: #4a607a;
+  font-weight: 400;
+  margin-top: 4px;
+}
+.callout-box {
+  background-color: #f4f8fb;
+  border-left: 4px solid #1b6ca8;
+  padding: 12px 16px;
+  margin: 16px 0;
+  border-radius: 0 4px 4px 0;
+}
+.warn-box {
+  background-color: #fff8f0;
+  border-left: 4px solid #d95f02;
+  padding: 12px 16px;
+  margin: 16px 0;
+  border-radius: 0 4px 4px 0;
+}
+.pipeline-flow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: stretch;
+  margin: 18px 0;
+}
+.pipeline-step {
+  flex: 1 1 180px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-top: 4px solid #1b365d;
+  border-radius: 6px;
+  padding: 10px 12px;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.05);
+  font-size: 0.92em;
+}
+.pipeline-step strong {
+  display: block;
+  color: #1b365d;
+  margin-bottom: 4px;
+}
+math {
+  font-size: 1.05em;
+}
+math[display="block"] {
+  margin: 1.05em 0;
+  padding: 6px 0;
+  overflow-x: auto;
+}
+table {
+  margin-top: 12px;
+  margin-bottom: 18px;
+}
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo       = TRUE,
+  message    = FALSE,
+  warning    = FALSE,
+  fig.width  = 9.5,
+  fig.height = 5.2,
+  dpi        = 144
+)
+
+proj_root <- if (file.exists("R/FMA_ISS.R")) {
+  normalizePath(".", winslash = "/")
+} else {
+  normalizePath("..", winslash = "/")
+}
+knitr::opts_knit$set(root.dir = proj_root)
+```
+
+# Executive Overview
+
+`FMA_ISS()` (implemented in `R/FMA_ISS.R` in the `fmacomp` package) is a high-performance, statistically unbiased R pipeline that constructs **catch-representative fishery length compositions**, optional **Age-Length Key (ALK) marginal fishery age compositions**, and **3-stage hierarchical bootstrap Input Sample Sizes (`BootESS`)** from North Pacific observer and catch-accounting databases (`AFSC` and `AKFIN`).
+
+The function produces both **single-fleet** (all gears combined) and **multi-gear** (`TRW` trawl, `HAL` longline, `POT` pot) outputs in a single execution, supporting either **unsexed** (`SEX = FALSE`) or **sexed** (`SEX = TRUE`: Female = `"1"`, Male = `"2"`, Unsexed = `"3"`) stock assessment configurations.
+
+<div class="pipeline-flow">
+  <div class="pipeline-step">
+    <strong>1. SQL Data Ingestion</strong>
+    Pulls Foreign (1977–1990) & Domestic At-Sea lengths, Port Eras A–D (`<=1998` to present), Blend/CAS catch, and Observer otolith ages.
+  </div>
+  <div class="pipeline-step">
+    <strong>2. Haul-Level Mean Weight</strong>
+    Deduplicates at-sea hauls (`HAUL_UID`) and imputes $\bar{w}$ (`kg/fish`) across a 7-tier gear-first hierarchy (`YAGM` $\rightarrow \dots \rightarrow$ `Y`).
+  </div>
+  <div class="pipeline-step">
+    <strong>3. Two-Stage Catch Lengths</strong>
+    Raises within-haul frequencies ($W_1$) by unique-haul numbers ($W_2$) and Blend catch numbers ($W_3, W_4$), then maps to `len_bins`.
+  </div>
+  <div class="pipeline-step">
+    <strong>4. Hierarchical ALK Ages</strong>
+    Projects **1-cm** catch-weighted lengths onto empirical conditional age-at-length $\hat{P}(A=a \mid L=l)$ with plus-group `max_age`.
+  </div>
+  <div class="pipeline-step">
+    <strong>5. 3-Stage Bootstrap ISS</strong>
+    Resamples `Vessel -> Haul -> Fish/Otolith` (with Option A Dirichlet-Multinomial borrowing on $H_s=1 / V_s=1$ strata) for `BootESS`.
+  </div>
+</div>
+
+```{r schema-graphic, echo=FALSE, out.width="100%", fig.cap="Figure 1. Complete data flow, two-stage ALK projection, and 3-stage hierarchical bootstrap schema in FMA_ISS()."}
+schema_img <- normalizePath(file.path(proj_root, "docs", "age_comp_bootstrap_schema.png"), winslash = "/", mustWork = FALSE)
+if (file.exists(schema_img)) {
+  knitr::include_graphics(schema_img, error = FALSE)
+}
+```
+
+## Summary of Methodological & Engineering Fixes vs. `LENGTH_BY_CATCH_short`
+
+| Feature / Issue | Legacy `LENGTH_BY_CATCH_short` | `FMA_ISS` |
+| :--- | :--- | :--- |
+| **Stratum Sampled Numbers (`YAGM_SNUM` & `AVWT`)** | Summed `YAGMH_SNUM` and `EXTRAPOLATED_WEIGHT` across all length-bin rows in a haul, dividing each stratum's effective weight by its mean number of length bins per haul ($\tilde{K}_s$) and over-weighting narrow-size or unsexed strata by 2x--5x. | Deduplicates strictly to **unique hauls (`HAUL_UID`)** prior to summing `YAGMH_SNUM`, `YAGMH_STONS`, and average weights so $\sum_{h \in s}\sum_l W_{1,h,l} W_{2,h} = 1$ in every stratum. |
+| **Minimum Stratum Sample Size** | Hardcoded `YAGM_SFREQ > 30`. | User-configurable `min_lengths` argument (default `30L`; can be set to `1L` to retain all sampled strata). |
+| **Assessment Size Bins** | Fixed `1:max_len`; required downstream `BIN_LEN_DATA.r` loop. | Configurable `len_bins` input (default `NULL` $\rightarrow$ `1:max_len`, or any SS3 bin edges such as `seq(0.5, 119.5, 1)`), matching `BIN_LEN_DATA.r` tail clamping via `findInterval()`. |
+| **Annual Fishery Age Comps** | Not implemented. | Optional `AGE = TRUE` computes annual single-fleet and by-gear marginal age compositions from **1-cm** catch-weighted lengths via a hierarchical observer ALK. |
+| **Input Sample Size (`Nsamp`)** | Commented-out `fishmethods::clus.mean` on `expand.dft()` rows (scalar mean length $\bar{L}$, hours of runtime); relied on raw `NHAUL` scaled to survey stations. | Vectorized **3-Stage Bootstrap (`Vessel -> Haul -> Fish/Otolith`)** computing McAllister--Ianelli Harmonic Mean ISS (`BootESS`) and Variance-Ratio ISS (`BootESS_VR`) in seconds. |
+| **Single-Haul / Single-Vessel Strata ($H_s = 1, V_s = 1$)** | Either excluded or produced zero between-cluster variance. | **Option A Variance Borrowing**: retains $H_s = 1$ / $V_s = 1$ strata with zero mean bias, inflating variance via centered Dirichlet-Multinomial draws parameterized by empirical cluster design effects ($\hat{d}_{\text{eff}}$). |
+| **Port Joins & SQL Fixes** | Truncated `-- insert spec` bug in `dom_length_port_A.sql`; `_mv` privilege error in `dom_length_port_C.sql`; fish-ticket multi-area row multiplication; slow Cartesian `fuzzy_dates()`; inconsistent `AVEWT` hierarchies; `SEX=TRUE` `MONTH_WED` `NULL` bug; stale `NSAMP` carryover in empty gear-years. | Fixed SQL placeholders and authorized views (`norpac_views.atl_landing_mgm_id`); added `vessel` to Port C and Age SQL; deduplicated tickets/reports; $O(N \log M)$ `data.table` rolling nearest-date join (`fuzzy_dates_dt()`); unified gear-first `AVEWT` hierarchy. |
+
+---
+
+# Database Architecture & SQL Query Specification
+
+## SQL Files, Connections, and Era Boundaries
+
+`FMA_ISS()` coordinates up to 11 SQL scripts stored in `inst/sql/` (auto-detected across `inst/sql/`, `sql/`, `SQL/`, `R/SQL/`, or specified via `sql_dir`):
+
+| SQL File | DB Connection | Oracle Schema / Tables | Years Covered | Role in Pipeline |
+| :--- | :--- | :--- | :--- | :--- |
+| `dom_length.sql` | `akfin_con` | `norpac.debriefed_haul`, `debriefed_spcomp`, `debriefed_length` | 1990--`ly` | Domestic at-sea haul lengths, `EXTRAPOLATED_WEIGHT` (kg), and `EXTRAPOLATED_NUMBER` (`NUMB`). |
+| `for_length.sql` | `afsc_con` | `norpac.foreign_length`, `foreign_haul`, `foreign_spcomp`, `foreign_fishing_operation` | 1977--1990 | Foreign & joint-venture at-sea haul lengths, `species_haul_weight` (kg), and `species_haul_number`. |
+| `dom_length_port_A.sql` | `afsc_con` | `norpac.domestic_port`, `domestic_length`, `domestic_port_spcomp` | $\le$ 1998 | Port Era A lengths; converts `sample_delivered` (`MT` $\times 1000$ or `LB` $\times 0.453592$) to kg. |
+| `dom_length_port_B.sql` | `afsc_con` | `norpac.domestic_port`, `atl_lov_vessel`, `domestic_length` | 1999--2007 | Port Era B lengths; matched to `fish_ticket.sql` by `FISH_TICKET_NO`, with $\pm 7$-day rolling vessel-date fallback. |
+| `dom_length_port_D.sql` | `afsc_con` | `obsint.debriefed_length`, `norpac.atl_lov_vessel` | 2008--2010 | Port Era D lengths (pre-`landing_report_id` transition); matched to `fish_ticket.sql` via $\pm 7$-day rolling vessel-date join. |
+| `dom_length_port_C.sql` | `afsc_con` | `obsint.debriefed_length`, `norpac_views.atl_landing_mgm_id` | 2011--`ly` | Port Era C lengths linked via `landing_report_id = report_id`; uses `obsint.debriefed_length.vessel` for true delivering vessel ID. |
+| `fish_ticket.sql` | `akfin_con` | `council.comprehensive_ft` | $>$ 1998 | Landed fish ticket weights (`adfg_i_whole_pounds * 0.000453592` metric tons), collapsed to 1 row per ticket / `(vessel, date)`. |
+| `dom_catch.sql` | `akfin_con` | `council.comprehensive_blend_ca` | $\le$ `ly` | Domestic Blend / Catch Accounting posted catch (`WEIGHT_POSTED` metric tons) by `YEAR`, `REPORTING_AREA_CODE`, `FMP_GEAR`, `MONTH_WED`. |
+| `for_catch.sql` | `afsc_con` | `norpac.foreign_blend` | 1977--1990 | Historical Foreign Blend catch (`blend_tonnage` metric tons) by `yr`, `area_number`, `vessel_class`, `week_date`. |
+| `dom_age.sql` | `akfin_con` | `norpac.debriefed_age` | $\le$ `ly` | Domestic observer age specimens (`YEAR`, `MONTH`, `CRUISE`, `VESSEL`, `GEAR`, `NMFS_AREA`, `HAUL_JOIN`, `SEX`, `LENGTH`, `AGE`). |
+| `for_age.sql` | `afsc_con` | `norpac.foreign_age`, `foreign_haul`, `foreign_fishing_operation` | 1977--1990 | Historical foreign observer age specimens (`YEAR`, `MONTH`, `CRUISE`, `VESSEL`, `GEAR`, `NMFS_AREA`, `HAUL_JOIN`, `SEX`, `LENGTH`, `AGE`). |
+
+## Spatial Domains, Gear Codes, and Identifier Harmonization
+
+* **Regional Filters (`sp_area`)**:
+  * `"BS"` (Bering Sea): `NMFS_AREA BETWEEN 500 AND 539`; foreign blend `area_name LIKE '%BERING%'`.
+  * `"AI"` (Aleutian Islands): `NMFS_AREA BETWEEN 540 AND 544` (eliminating the legacy `539` boundary overlap with BS); foreign blend `LIKE '%ALEUTIANS%'`.
+  * `"GOA"` (Gulf of Alaska): `NMFS_AREA BETWEEN 600 AND 699`; foreign blend `IN ('KODIAK','YAKUTAT','SHUMAGIN','S.E. ALASKA','SHELIKOF STR.','CHIRIKOF')`.
+* **2-Digit Reporting Zones (`AREA2`)**: $\text{AREA2} = 10 \lfloor \text{AREA} / 10 \rfloor$, with `AREA2 == 500` recoded to `510` (and foreign 2-digit codes `< 100` multiplied by `10`).
+* **Gear Mapping (`GEAR`)**: Standardized across observer gear codes `(1,2,3,4) -> "TRW"`, `(6) -> "POT"`, `(5,7,8,9,10,11,68) -> "HAL"`, retaining `GEAR %in% c("POT", "TRW", "HAL")`.
+* **Sex Coding (`SEX`)**: Length SQL queries code `'F' -> "1"`, `'M' -> "2"`, `'U' -> "3"`. Age SQL queries return raw `'F'`, `'M'`, `'U'`, which `prepare_age_records()` maps identically to `"1"`, `"2"`, `"3"`.
+* **Collision-Free Vessel & Haul Identifiers**:
+  * `HAUL_UID = paste0(SOURCE, "_", CRUISE, "_", HAUL_JOIN)` prevents sequence-number collisions between `norpac.foreign_haul` (`SOURCE = "FOREIGN"`), `norpac.debriefed_haul` (`SOURCE = "DOMESTIC"`), and Port Eras (`"PORT_A"`--`"PORT_D"`).
+  * `VESSEL_UID` prioritizes ADF&G / delivering vessel codes (`VES_AKR_ADFG`, `DELIVERING_VESSEL`, or `obsint.debriefed_length.vessel` in Port Era C) and falls back to `PERMIT` (which holds the foreign vessel code in `for_length.sql`), preventing `NA` foreign ADFG numbers or shoreside processor plant permits from lumping distinct vessels together.
+
+---
+
+# Complete Mathematical Formulation
+
+## Haul-Deduplicated Average Weights & Catch Numbers
+
+Let $\mathcal{H}_{\text{sea}}$ denote the set of **unique** at-sea observer hauls (`DOMESTIC` and `FOREIGN`, deduplicated by `(SOURCE, HAUL_JOIN)`) with positive extrapolated weight $W_h > 0$ (kg) and extrapolated fish count $N_h > 0$ (`NUMB`). For any grouping level $\mathcal{G}$, the ratio-of-sums mean fish weight (kg/fish) is:
+
+$$\bar{w}_{\mathcal{G}} = \frac{\sum_{h \in \mathcal{H}_{\text{sea}}(\mathcal{G})} W_h}{\sum_{h \in \mathcal{H}_{\text{sea}}(\mathcal{G})} N_h}$$
+
+Because gear selectivity (`POT` vs. `HAL` vs. `TRW`) strongly governs fish size, missing cells are imputed in-place (`assign_avewt_inplace()`) through a consistent **7-tier gear-first hierarchy**:
+
+$$\bar{w}_{y,a,g,m} = \text{coalesce}\!\Big(\bar{w}_{y,a,g,m}^{\text{YAGM}},\; \bar{w}_{y,g,m}^{\text{YGM}},\; \bar{w}_{y,g,q}^{\text{YGQ}},\; \bar{w}_{y,a,m}^{\text{YAM}},\; \bar{w}_{y,a,q}^{\text{YAQ}},\; \bar{w}_{y,g}^{\text{YG}},\; \bar{w}_{y}^{\text{Y}}\Big)$$
+
+where $y = \text{YEAR}$, $a = \text{AREA2}$, $g = \text{GEAR}$, $m = \text{MONTH}$, and $q = \lfloor (m - 1)/3 \rfloor + 1 = \text{QUARTER}$.
+
+1. **Port Offload Extrapolated Numbers**: For port deliveries reporting landed metric tons $T_h^{\text{port}}$, offload weight in kg is $W_h = 1000 \, T_h^{\text{port}}$ and offload fish number is $N_h = W_h / \bar{w}_{y,a,g,m}$ (for Era A, $W_h$ comes directly from `domestic_port_spcomp` and $N_h = W_h / \bar{w}_{y,a,g,m}$).
+2. **Blend / CAS Stratum Catch Numbers**: Given Blend catch tonnage $T_{y,a,g,m}^{\text{blend}} > 0$ in stratum $s = (y, a, g, m)$, estimated catch in numbers is:
+
+$$\hat{C}_{s} = \hat{C}_{y,a,g,m} = \frac{1000 \, T_{y,a,g,m}^{\text{blend}}}{\bar{w}_{y,a,g,m}}, \qquad \hat{C}_{y,g} = \sum_{a, m} \hat{C}_{y,a,g,m}, \qquad \hat{C}_{y} = \sum_{g, a, m} \hat{C}_{y,a,g,m}$$
+
+---
+
+## Annual & By-Gear Catch-Weighted Length Compositions
+
+Let $h \in s$ index unique observed hauls and port offloads (`HAUL_UID`) inside stratum $s = (y, a, g, m)$. Let $f_{h,c}$ be the measured fish count (`SUM_FREQUENCY`) in haul $h$ and length cell $c$, where:
+
+* $c = l$ (1-cm length) when `SEX = FALSE`, or
+* $c = (x, l)$ for sex $x \in \{1, 2, 3\}$ and 1-cm length $l$ when `SEX = TRUE`.
+
+Define the haul sample size $n_h = \sum_c f_{h,c}$ (`YAGMH_SFREQ`), the stratum total measured fish $n_s = \sum_{h \in s} n_h$ (`YAGM_SFREQ`), and the **unique-haul** stratum sampled fish numbers $N_s^{\text{samp}} = \sum_{h \in s} N_h$ (`YAGM_SNUM`).
+
+### Hierarchical Catch Weights ($W_1, W_2, W_3, W_4$)
+
+For each cell $c$ in haul $h \in s$:
+
+$$W_{1,h,c} = \frac{f_{h,c}}{n_h}, \qquad W_{2,h} = \frac{N_h}{N_s^{\text{samp}}} = \frac{N_h}{\sum_{h' \in s} N_{h'}}, \qquad W_{3,s} = \frac{\hat{C}_s}{\hat{C}_{y,g}}, \qquad W_{4,s} = \frac{\hat{C}_s}{\hat{C}_y}$$
+
+Each observation's composite catch weight for the **single-fleet** model (`WEIGHTX`) and **multi-gear** model (`WEIGHTX_GEAR`) is:
+
+$$\omega_{h,c}^{\text{single}} = W_{1,h,c} \cdot W_{2,h} \cdot W_{4,s}, \qquad \omega_{h,c}^{\text{gear}} = W_{1,h,c} \cdot W_{2,h} \cdot W_{3,s}$$
+
+<div class="callout-box">
+**Why Unique-Haul Deduplication in $W_{2,h}$ Is Essential:** Because $\sum_c W_{1,h,c} = 1$ for every haul $h$ and $\sum_{h \in s} W_{2,h} = 1$ when $N_s^{\text{samp}}$ sums once per unique haul, the total weight of stratum $s$ before normalization is $\sum_{h \in s}\sum_c \omega_{h,c}^{\text{single}} = W_{4,s}$ — **exact proportionality to Blend catch numbers**. In legacy code where $N_h$ was summed across all $K_h$ length rows of haul $h$, $\sum_{h,c} W_{1,h,c} W_{2,h} = 1 / \tilde{K}_s$, biasing strata inversely to their number of observed length bins.
+</div>
+
+### Stratum Sample-Size Filter & `len_bins` Mapping
+
+Only strata satisfying both positive Blend catch ($\hat{C}_s > 0$) and the user-specified sample threshold are retained:
+
+$$\mathcal{S}_y = \big\{s = (y, a, g, m) : n_s \ge \text{min\_lengths} \;\text{ and }\; \hat{C}_s > 0\big\}, \qquad \mathcal{S}_{y,g} = \big\{s \in \mathcal{S}_y : \text{gear}(s) = g\big\}$$
+
+Given sorted target length bins $\mathcal{B} = (b_1 < b_2 < \dots < b_K)$ (defaulting to $1, 2, \dots, L_{\max}$ when `len_bins = NULL`), each raw length $l$ maps onto bin $b(l) \in \mathcal{B}$ via `map_to_len_bins()` (identical to `BIN_LEN_DATA.r`):
+
+$$b(l) = \begin{cases} b_1, & l < b_2 \quad \text{(minus-group tail)} \\ b_k, & b_k \le l < b_{k+1},\;\; k \in \{2, \dots, K-1\} \\ b_K, & l \ge b_K \quad \text{(plus-group tail)} \end{cases}$$
+
+### Normalized Annual Length Proportions
+
+* **Unsexed (`SEX = FALSE`)**:
+  $$\hat{p}_{y,B}^{\text{len}} = \frac{\sum_{s \in \mathcal{S}_y} \sum_{h \in s} \sum_{l : b(l) = B} \omega_{h,l}^{\text{single}}}{\sum_{B' \in \mathcal{B}} \sum_{s \in \mathcal{S}_y} \sum_{h \in s} \sum_{l : b(l) = B'} \omega_{h,l}^{\text{single}}}, \qquad \hat{p}_{y,g,B}^{\text{len}} = \frac{\sum_{s \in \mathcal{S}_{y,g}} \sum_{h \in s} \sum_{l : b(l) = B} \omega_{h,l}^{\text{gear}}}{\sum_{B' \in \mathcal{B}} \sum_{s \in \mathcal{S}_{y,g}} \sum_{h \in s} \sum_{l : b(l) = B'} \omega_{h,l}^{\text{gear}}}$$
+* **Sexed (`SEX = TRUE`, $x \in \{1, 2, 3\}$, normalized jointly within `YEAR` or `YEAR × GEAR`)**:
+  $$\hat{p}_{y,x,B}^{\text{len}} = \frac{\sum_{s \in \mathcal{S}_y} \sum_{h \in s} \sum_{l : b(l) = B} \omega_{h,(x,l)}^{\text{single}}}{\sum_{x'=1}^3 \sum_{B' \in \mathcal{B}} \sum_{s \in \mathcal{S}_y} \sum_{h \in s} \sum_{l : b(l) = B'} \omega_{h,(x',l)}^{\text{single}}}$$
+  *(and analogously $\hat{p}_{y,g,x,B}^{\text{len}}$ over $s \in \mathcal{S}_{y,g}$ using $\omega_{h,(x,l)}^{\text{gear}}$).*
+
+---
+
+## Annual & By-Gear Catch-Weighted Age Compositions (`AGE = TRUE`)
+
+Observer age structures (otoliths) are collected via length-stratified or fixed-quota subsampling rather than strictly proportional to haul catch. Because conditional age-at-length $P(A = a \mid L = l)$ is statistically invariant to length-stratified sampling, `project_alk_age_compositions()` computes annual catch-at-age in **two stages**:
+
+### Stage 1: Raw 1-cm Catch-Weighted Length Input
+
+Even when coarse `len_bins` (e.g., 3-cm or 5-cm bins) are requested for the length composition output, the ALK step always uses the **unbinned 1-cm catch-weighted length distribution** $\hat{p}_{y,l}^{(1\text{cm})}$ (or $\hat{p}_{y,x,l}^{(1\text{cm})}$ when `SEX = TRUE`) so growth curvature within coarse length bins is never blurred:
+
+$$\hat{p}_{y,l}^{(1\text{cm})} = \frac{\sum_{s \in \mathcal{S}_y} \sum_{h \in s} \omega_{h,l}^{\text{single}}}{\sum_{l'} \sum_{s \in \mathcal{S}_y} \sum_{h \in s} \omega_{h,l'}^{\text{single}}}, \qquad \hat{p}_{y,x,l}^{(1\text{cm})} = \frac{\sum_{s \in \mathcal{S}_y} \sum_{h \in s} \omega_{h,(x,l)}^{\text{single}}}{\sum_{x'=1}^3 \sum_{l'} \sum_{s \in \mathcal{S}_y} \sum_{h \in s} \omega_{h,(x',l')}^{\text{single}}}$$
+
+### Stage 2: Plus-Group Capping & Hierarchical Empirical ALK
+
+Every valid aged specimen $i$ ($a_i \ge \text{min\_age}$, $l_i > 0$, $g_i \in \{\text{POT}, \text{TRW}, \text{HAL}\}$) is assigned to model age bin $a_i^* \in \mathcal{A} = \{\text{min\_age}, \dots, \text{max\_age}\}$:
+
+$$a_i^* = \min(a_i,\; \text{max\_age})$$
+
+For any conditioning stratum $\mathcal{D}$ (e.g., `(YEAR, LENGTH)` or `(YEAR, GEAR, SEX, LENGTH)`), let $m_{\mathcal{D}, a}$ be the count of aged otoliths in $\mathcal{D}$ with $a_i^* = a$, and $m_{\mathcal{D}, \bullet} = \sum_{a \in \mathcal{A}} m_{\mathcal{D}, a}$. When $m_{\mathcal{D}, \bullet} > 0$, the empirical ALK probability is:
+
+$$\hat{P}_{\mathcal{D}}(A = a) = \frac{m_{\mathcal{D}, a}}{m_{\mathcal{D}, \bullet}}$$
+
+To handle tail lengths present in the fishery catch that lack an exact 1-cm otolith match at the finest conditioning level, $\hat{P}(A = a \mid \cdot)$ resolves through an ordered fallback hierarchy using coarse length window $c(l) = w \lfloor l / w \rfloor$ (where $w = \text{alk\_bin\_fallback\_cm}$, default `5` cm):
+
+| Output Mode | Priority 1 (Finest) | Priority 2 | Priority 3 | Priority 4 | Priority 5 (Coarse Window) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Single-Fleet, `SEX = FALSE`** | `(YEAR, LENGTH)` | `(YEAR, L_COARSE)` | — | — | — |
+| **Single-Fleet, `SEX = TRUE`** | `(YEAR, SEX, LENGTH)` *(for F/M)* | `(YEAR, LENGTH)` *(sex-pooled; primary for U)* | `(YEAR, L_COARSE)` | — | — |
+| **By-Gear, `SEX = FALSE`** | `(YEAR, GEAR, LENGTH)` *(if `alk_by_gear`)* | `(YEAR, LENGTH)` | `(YEAR, L_COARSE)` | — | — |
+| **By-Gear, `SEX = TRUE`** | `(YEAR, GEAR, SEX, LENGTH)` *(if `alk_by_gear`, F/M)* | `(YEAR, GEAR, LENGTH)` *(if `alk_by_gear`)* | `(YEAR, SEX, LENGTH)` *(F/M)* | `(YEAR, LENGTH)` | `(YEAR, L_COARSE)` |
+
+### Marginal Annual Age-Composition Equations
+
+1. **Single-Fleet Unsexed Annual Age Composition (`age_single`, `SEX = FALSE`)**:
+   $$w_{y,a}^{\text{age}} = \sum_{l} \hat{p}_{y,l}^{(1\text{cm})} \, \hat{P}(A = a \mid y, l), \qquad \hat{p}_{y,a}^{\text{age}} = \frac{w_{y,a}^{\text{age}}}{\sum_{a' = \text{min\_age}}^{\text{max\_age}} w_{y,a'}^{\text{age}}}$$
+   The exact-cm ALK coverage diagnostic (`ALK_EXACT_COV`) reports the fraction of projected catch numbers matched at exact 1-cm resolution (`Priority 1`) prior to coarse-bin fallback:
+   $$\text{ALK\_EXACT\_COV}_y = \sum_{l : m_{y,l,\bullet} > 0} \hat{p}_{y,l}^{(1\text{cm})}$$
+
+2. **Single-Fleet Sexed Annual Age Composition (`age_single`, `SEX = TRUE`)**:
+   $$w_{y,x,a}^{\text{age}} = \sum_{l} \hat{p}_{y,x,l}^{(1\text{cm})} \, \hat{P}(A = a \mid y, x, l), \qquad \hat{p}_{y,x,a}^{\text{age}} = \frac{w_{y,x,a}^{\text{age}}}{\sum_{x' \in \{1,2,3\}} \sum_{a' = \text{min\_age}}^{\text{max\_age}} w_{y,x',a'}^{\text{age}}}$$
+
+3. **By-Gear Annual Age Composition (`age_by_gear`)**:
+   $$w_{y,g,a}^{\text{age}} = \sum_{l} \hat{p}_{y,g,l}^{(1\text{cm})} \, \hat{P}(A = a \mid y, g, l), \qquad \hat{p}_{y,g,a}^{\text{age}} = \frac{w_{y,g,a}^{\text{age}}}{\sum_{a' = \text{min\_age}}^{\text{max\_age}} w_{y,g,a'}^{\text{age}}}$$
+   *(and jointly normalized over $(x', a')$ within each $(y, g)$ when `SEX = TRUE`).*
+
+---
+
+## 3-Stage Hierarchical Bootstrap & Option A Variance Borrowing (`boot_ess = TRUE`)
+
+### Multi-Vessel Strata ($V_s \ge 2$): 3-Stage Non-Parametric Resampling
+
+For each bootstrap replicate $b = 1, \dots, B$ (`boot_n`, default `500`) and each retained stratum $s \in \mathcal{S}_y$ having $V_s \ge 2$ distinct observed vessels:
+
+1. **Stage 1 — Resample Vessels within Stratum $s$**:
+   $$\mathbf{u}_s^{(b)} = \big(u_{s,1}^{(b)}, \dots, u_{s,V_s}^{(b)}\big) \sim \text{Multinomial}\!\left(V_s,\; \tfrac{1}{V_s}\mathbf{1}_{V_s}\right)$$
+2. **Stage 2 — Resample Hauls/Offloads within Each Selected Vessel**:
+   For each vessel $v$ with $u_{s,v}^{(b)} > 0$ and $H_{s,v}$ observed hauls in stratum $s$, the combined haul selection counts across all $u_{s,v}^{(b)}$ copies of vessel $v$ follow:
+   $$\mathbf{m}_{s,v}^{(b)} \sim \text{Multinomial}\!\left(u_{s,v}^{(b)} H_{s,v},\; \tfrac{1}{H_{s,v}}\mathbf{1}_{H_{s,v}}\right)$$
+3. **Stage 3 — Resample Fish Lengths within Each Selected Haul**:
+   For each haul $h$ with total multiplicity $m_h^{(b)} > 0$ and observed cell proportions $\hat{\mathbf{q}}_h = \mathbf{f}_h / n_h$, the sum of $m_h^{(b)}$ independent size-$n_h$ multinomial resamples has the exact distribution:
+   $$\mathbf{F}_h^{(b)} \sim \text{Multinomial}\!\left(m_h^{(b)} n_h,\; \hat{\mathbf{q}}_h\right), \qquad \hat{\mathbf{q}}_h^{(b)} = \frac{\mathbf{F}_h^{(b)}}{m_h^{(b)} n_h}$$
+4. **Replicate Stratum Composition & Average-Weight Propagation**:
+   $$\hat{\mathbf{q}}_s^{(b)} = \frac{\sum_{h \in s} m_h^{(b)} N_h \, \hat{\mathbf{q}}_h^{(b)}}{\sum_{h \in s} m_h^{(b)} N_h}, \qquad \bar{w}_s^{(b)} = \frac{1000 \sum_{h \in s} m_h^{(b)} T_h^{\text{haul}}}{\sum_{h \in s} m_h^{(b)} N_h}, \qquad \hat{C}_s^{(b)} = \frac{1000 \, T_s^{\text{blend}}}{\bar{w}_s^{(b)}}$$
+
+### Single-Vessel & Single-Haul Strata ($V_s = 1$, Including $H_s = 1$): Option A Variance Borrowing
+
+When $V_s = 1$ (which includes every single-haul stratum $H_s = 1$), naive cluster resampling underestimates variance because between-vessel dispersion cannot be observed directly inside $s$. **Option A** borrows empirical cluster overdispersion while keeping stratum $s$ centered on its own observed length distribution:
+
+1. **Closed-Form Empirical Cluster Design Effect ($\hat{d}_{s'}$)**: Across all multi-vessel strata ($V_{s'} \ge 2$), let $w_{s',v} = N_{s',v} / \sum_{v'} N_{s',v'}$ and $w_{s',h} = N_h / \sum_{h'} N_{h'}$. Combining ultimate-cluster between-vessel variance and within-haul multinomial variance relative to simple random sampling ($V_{\text{SRS}}$) gives:
+   $$\widehat{V}_{\text{between}}(s') = \frac{V_{s'}}{V_{s'} - 1} \sum_{v=1}^{V_{s'}} w_{s',v}^2 \sum_{k=1}^K \left(\hat{q}_{s',v,k} - \hat{q}_{s',k}\right)^2, \qquad \widehat{V}_{\text{within}}(s') = \sum_{h \in s'} w_{s',h}^2 \frac{\sum_{k=1}^K \hat{q}_{h,k}(1 - \hat{q}_{h,k})}{n_h}$$
+   $$\widehat{V}_{\text{SRS}}(s') = \frac{\sum_{k=1}^K \hat{q}_{s',k}(1 - \hat{q}_{s',k})}{n_{s'}}, \qquad \hat{d}_{s'} = \min\!\left(100,\; \max\!\left(1,\; \frac{\widehat{V}_{\text{between}}(s') + \widehat{V}_{\text{within}}(s')}{\widehat{V}_{\text{SRS}}(s')}\right)\right)$$
+   Stratum design effects $\hat{d}_{s'}$ are pooled (weighted by $n_{s'}$) into a lookup hierarchy:
+   $$(\text{YEAR}, \text{GEAR}, \text{QUARTER}) \;\rightarrow\; (\text{YEAR}, \text{GEAR}) \;\rightarrow\; (\text{GEAR}) \;\rightarrow\; \text{Global} \;\rightarrow\; d_{\text{default}}$$
+2. **Centered Dirichlet-Multinomial Draw ($H_s = 1$)**: Given borrowed design effect $\hat{d} = \hat{d}_{\text{borrow}}(s)$ ($1 < \hat{d} < n_s$), concentration parameter $\alpha_0 = \dfrac{n_s - \hat{d}}{\hat{d} - 1}$ yields:
+   $$\mathbf{p}_s^{(b)} \sim \text{Dirichlet}\!\left(\alpha_0 \hat{\mathbf{q}}_s\right), \qquad \hat{\mathbf{q}}_s^{(b)} = \frac{1}{n_s}\text{Multinomial}\!\left(n_s,\; \mathbf{p}_s^{(b)}\right)$$
+   *(If $\hat{d} \ge n_s$, the $\alpha_0 \to 0^+$ limit draws $\text{Multinomial}(1, \hat{\mathbf{q}}_s)$; if $V_s = 1$ with $H_s \ge 2$, hauls are resampled within the vessel and each haul draw receives residual overdispersion $\sqrt{\hat{d}}$.)*
+
+### Coupled 3-Stage Age Bootstrap & Effective Sample Size Formulas
+
+When `AGE = TRUE`, replicate $b$ also resamples observer age specimens in 3 stages (`Vessel -> Haul -> Otolith`) within each `(YEAR, GEAR)` group, constructs replicate row-normalized ALK matrices $\widehat{\mathbf{ALK}}_y^{(b)}$ (with the exact same hierarchical fallbacks), and computes $\hat{\mathbf{p}}_{y,\text{age}}^{(b)} \propto (\hat{\mathbf{p}}_{y,\text{len}}^{(1\text{cm})(b)})^\top \widehat{\mathbf{ALK}}_y^{(b)}$ via C/BLAS `crossprod()`.
+
+Given point estimate $\hat{\mathbf{p}} = (\hat{p}_1, \dots, \hat{p}_K)$ and bootstrap replicates $\hat{\mathbf{p}}^{(1)}, \dots, \hat{\mathbf{p}}^{(B)}$ (with $\bar{p}_k = \frac{1}{B}\sum_{b=1}^B \hat{p}_k^{(b)}$):
+
+1. **`BootESS` — McAllister--Ianelli Harmonic Mean ISS *(Primary Stock Synthesis `Nsamp` Input)***:
+   $$\text{ESS}^{(b)} = \frac{\sum_{k=1}^K \hat{p}_k^{(b)}\!\left(1 - \hat{p}_k^{(b)}\right)}{\sum_{k=1}^K \left(\hat{p}_k^{(b)} - \hat{p}_k\right)^2}, \qquad \widehat{\text{ISS}}_{\text{HM}} = \left(\frac{1}{B}\sum_{b=1}^B \frac{1}{\text{ESS}^{(b)}}\right)^{-1}$$
+2. **`BootESS_VR` — Multinomial Variance-Ratio ISS *(Diagnostic Cross-Check)***:
+   $$\widehat{\text{Var}}_B(\hat{p}_k) = \frac{1}{B - 1}\sum_{b=1}^B \left(\hat{p}_k^{(b)} - \bar{p}_k\right)^2, \qquad \widehat{\text{ISS}}_{\text{VR}} = \frac{\sum_{k=1}^K \bar{p}_k(1 - \bar{p}_k)}{\sum_{k=1}^K \widehat{\text{Var}}_B(\hat{p}_k)}$$
+
+---
+
+# Function & Module Reference
+
+## Primary Entry Point: `FMA_ISS()`
+
+```r
+FMA_ISS(
+  species           = fsh_sp_str,
+  species_catch     = fsh_sp_label,
+  for_species_catch = for_sp_label,
+  sp_area           = fsh_sp_area,
+  ly                = final_year,
+  SEX               = TRUE,
+  PORT              = TRUE,
+  min_lengths       = 30L,
+  len_bins          = NULL,
+  AGE               = FALSE,
+  min_age           = 0L,
+  max_age           = 20L,
+  alk_by_gear       = TRUE,
+  boot_ess          = TRUE,
+  boot_n            = 500L,
+  boot_seed         = NULL,
+  default_deff      = 3.0,
+  afsc_con          = afsc,
+  akfin_con         = akfin,
+  sql_dir           = NULL
+)
+```
+
+| Parameter | Type & Default | Detailed Description |
+| :--- | :--- | :--- |
+| `species` | `numeric` / `character` (`fsh_sp_str`) | Observer species code(s) in `NORPAC` / `OBSINT` (e.g., `202` for Pacific cod, `140` for yellowfin sole; vector codes supported for species complexes). |
+| `species_catch` | `character` (`fsh_sp_label`) | AKFIN Catch Accounting species group code(s) in `COMPREHENSIVE_BLEND_CA` and `COMPREHENSIVE_FT` (e.g., `"PCOD"`). |
+| `for_species_catch` | `character` (`for_sp_label`) | Foreign blend species name in `norpac.foreign_blend` (e.g., `"PACIFIC COD"`). |
+| `sp_area` | `character` (`fsh_sp_area`) | Management region: `"BS"` (500--539), `"AI"` (540--544), or `"GOA"` (600--699). |
+| `ly` | `integer` (`final_year`) | Terminal year included across catch, length, port, and age queries (`YEAR <= ly`). |
+| `SEX` | `logical` (`TRUE`) | `FALSE` pools across sexes; `TRUE` stratifies by `"1"` (Female), `"2"` (Male), `"3"` (Unsexed) with joint normalization within year / gear-year. |
+| `PORT` | `logical` (`TRUE`) | `TRUE` includes shoreside port observer data across Eras A--D; `FALSE` restricts both length and age data to at-sea hauls (`H...`). |
+| `min_lengths` | `numeric` (`30L`) | Minimum measured fish (`YAGM_SFREQ >= min_lengths`) required to retain a `(YEAR, AREA2, GEAR, MONTH)` stratum. Set `1L` to keep all sampled strata. |
+| `len_bins` | `numeric` (`NULL`) | Vector of lower length-bin edges (e.g., `seq(0.5, 119.5, 1)` or `seq(4, 109, 3)`). Defaults to `1:max_len` when `NULL`. |
+| `AGE` | `logical` (`FALSE`) | When `TRUE`, queries `dom_age.sql` + `for_age.sql` and returns catch-weighted ALK age compositions (`age_single` and `age_by_gear`). |
+| `min_age`, `max_age` | `integer` (`0L`, `20L`) | Minimum age retained (`AGE >= min_age`) and plus-group cap (`AGE >= max_age` pooled into `max_age`). |
+| `alk_by_gear` | `logical` (`TRUE`) | When `TRUE`, `age_by_gear` prioritizes gear-specific ALK cells `(YEAR, GEAR, [SEX,] LENGTH)` before falling back to year-pooled ALK cells. |
+| `boot_ess` | `logical` (`TRUE`) | When `TRUE`, runs the 3-stage bootstrap (`Vessel -> Haul -> Fish/Otolith`) and populates `BootESS` and `BootESS_VR`. |
+| `boot_n` | `integer` (`500L`) | Number of bootstrap iterations $B$ (`500` recommended for standard runs; `1000` for final assessment tables). |
+| `boot_seed` | `integer` (`NULL`) | Optional random seed passed to `set.seed()` for exact reproducibility across runs. |
+| `default_deff` | `numeric` (`3.0`) | Fallback overdispersion factor used only if zero multi-vessel strata exist in the entire dataset. |
+| `afsc_con`, `akfin_con` | `DBIConnection` | Authenticated ODBC connections to `AFSC` and `AKFIN` (created via `fma_connect_afsc()` and `fma_connect_akfin()`). |
+| `sql_dir` | `character` (`NULL`) | Directory containing `.sql` templates; when `NULL`, searches `sql/`, `SQL/`, `R/SQL/`, and `../SQL/`. |
+
+## Modular Internal / Testable Functions in `R/FMA_ISS.R`
+
+Separating database SQL execution from mathematical estimation allows unit testing and simulation studies without live database connections:
+
+* `compute_catch_compositions(...)`: Pure in-memory `data.table` estimator accepting `all_length_dt`, `catch_dt`, `avwt_tables`, and optional `age_dt`.
+* `build_avewt_hierarchy(haul_dt)` & `assign_avewt_inplace(dt, avwt)`: Builds haul-deduplicated 7-level average-weight tables and imputes `AVEWT` without table copies.
+* `fuzzy_dates_dt(length_data, fish_ticket, ndays = 7L)`: $O(N \log M)$ rolling nearest-date join (`roll = "nearest"`) matching port deliveries to fish tickets within $\pm \text{ndays}$.
+* `map_to_len_bins(lengths, len_bins)`: Vectorized `findInterval()` bin mapper matching `BIN_LEN_DATA.r` minus/plus tail semantics.
+* `prepare_age_records(...)` & `project_alk_age_compositions(...)`: Harmonizes domestic/foreign age records and performs hierarchical ALK projection.
+* `estimate_borrowed_deff_hierarchy(...)`, `run_three_stage_bootstrap(...)`, & `calc_iss_from_replicates(...)`: Implements closed-form ultimate-cluster design effects, 3-stage + Option A Dirichlet-Multinomial resampling, and McAllister--Ianelli / Variance-Ratio ISS calculations.
+
+## Output Schema Dictionary
+
+When `AGE = FALSE`, the function returns `list(LF_single, LF_by_gear)` (with `attr(out, "catch_coverage")` and `attr(out, "borrowed_deff")`) for drop-in compatibility with legacy code indexing `[[1]]` and `[[2]]`. When `AGE = TRUE`, it returns a named 6-element list:
+
+1. **`length_single` (`[[1]]`)** & **`length_by_gear` (`[[2]]`)**:
+   * `YEAR` (`int`), `GEAR` (`chr`, in `length_by_gear`), `SEX` (`chr`, if `SEX = TRUE`), `LENGTH` (`num`, bin value)
+   * `FREQ` (`num`): Catch-weighted proportion summing to `1.0` within each `YEAR` (or `YEAR × GEAR`).
+   * `BootESS` (`num`): 3-stage McAllister--Ianelli Harmonic Mean Input Sample Size ($\widehat{\text{ISS}}_{\text{HM}}$).
+   * `BootESS_VR` (`num`): 3-stage Multinomial Variance-Ratio ISS ($\widehat{\text{ISS}}_{\text{VR}}$).
+   * `NSAMP` (`num`): Raw count of measured fish in retained strata.
+   * `NHAUL`, `NVESSEL`, `NSTRATA` (`int`): Unique sampled hauls/offloads, vessels, and `AREA2_MONTH_GEAR` strata.
+2. **`age_single` (`[[3]]`)** & **`age_by_gear` (`[[4]]`)**:
+   * `YEAR` (`int`), `GEAR` (`chr`, in `age_by_gear`), `SEX` (`chr`, if `SEX = TRUE`), `AGE` (`int`, `min_age:max_age`)
+   * `FREQ` (`num`): Catch-weighted marginal age proportion summing to `1.0` within each `YEAR` (or `YEAR × GEAR`).
+   * `NSAMP_AGE`, `NHAUL_AGE`, `NVESSEL_AGE` (`int`): Aged otolith count, unique age hauls/offloads, and unique age vessels.
+   * `ALK_EXACT_COV` (`num`, in unsexed `age_single`): Proportion of catch length distribution matched at exact 1-cm ALK resolution prior to coarse-bin fallback.
+   * `BootESS`, `BootESS_VR` (`num`): Coupled 3-stage length + 3-stage ALK bootstrap Input Sample Sizes.
+3. **`catch_coverage` (`[[5]]`)**:
+   * `YEAR`, `TOTAL_CATCH_TONS`, `COVERED_CATCH_PROP` (fraction of annual Blend catch numbers in retained `YAGM_SFREQ >= min_lengths` strata), `N_STRATA_KEPT`, `N_STRATA_H1`, `N_STRATA_V1`, `CATCH_PROP_IN_H1`, `CATCH_PROP_IN_V1`.
+4. **`borrowed_deff` (`[[6]]`)**:
+   * `YEAR`, `GEAR`, `AREA2`, `MONTH`, `YAGM_NHAUL`, `YAGM_NVESSEL`, `DEFF_BORROW` (borrowed cluster design effect $\hat{d}_{\text{borrow}}(s)$).
+
+---
+
+# Worked Synthetic Demonstration & Diagnostics
+
+All code chunks below run live on **100% synthetic observer data** via `compute_catch_compositions()` (containing zero confidential records or database credentials).
+
+```{r synth-simulation}
+library(data.table)
+source("R/FMA_ISS.R")
+
+set.seed(2026)
+
+# Construct 3 synthetic fishery years illustrating distinct sampling regimes:
+# - 2022 (Well-mixed fleet): 8 vessels x 3 hauls x 60 fish (1,440 fish) across TRW & POT; low intra-vessel correlation.
+# - 2023 (Clustered schools): Same 1,440 fish & 24 hauls, but vessels target distinct narrow cohort modes -> high DEFF!
+# - 2024 (Sparse + H=1 edge stratum):
+#     * Area 510 TRW (Month 2, 40% catch): 4 clustered vessels x 2 hauls x 50 fish
+#     * Area 520 TRW (Month 3, 40% catch): Single-haul stratum (H=1, V=1, 45 fish @ ~78 cm) -> Option A borrowing
+#     * Area 510 POT (Month 9, 20% catch): Lightly sampled stratum (H=2, V=2, 18 fish total) -> tests `min_lengths`!
+
+sim_hauls <- list()
+hid <- 1L
+
+# Year 2022: Homogeneous vessels within each gear
+for (g in c("TRW", "POT")) {
+  mu_g <- if (g == "TRW") 52 else 66
+  for (v in 1:4) {
+    for (h in 1:3) {
+      lens <- pmax(20L, pmin(105L, as.integer(round(rnorm(60, mean = mu_g, sd = 7.0)))))
+      tab <- as.data.table(table(LENGTH = lens))
+      sim_hauls[[length(sim_hauls) + 1L]] <- data.table(
+        SPECIES = 202, YEAR = 2022L, GEAR = g, AREA2 = 510, AREA = 517,
+        MONTH = if (g == "TRW") 2L else 9L, QUARTER = if (g == "TRW") 1L else 3L,
+        CRUISE = 100L + v, VES_AKR_ADFG = 1000L + v + (g == "POT") * 100L,
+        HAUL_JOIN = paste0("H", hid), SEX = "1",
+        LENGTH = as.numeric(tab$LENGTH), SUM_FREQUENCY = as.numeric(tab$N),
+        EXTRAPOLATED_WEIGHT = 12000, NUMB = 4000, SOURCE = "DOMESTIC"
+      )
+      hid <- hid + 1L
+    }
+  }
+}
+
+# Year 2023: Strongly vessel-clustered schools
+vessel_modes <- c(40, 46, 58, 70, 55, 64, 74, 82)
+for (idx in seq_along(vessel_modes)) {
+  g <- if (idx <= 4) "TRW" else "POT"
+  for (h in 1:3) {
+    lens <- pmax(20L, pmin(105L, as.integer(round(rnorm(60, mean = vessel_modes[idx], sd = 2.2)))))
+    tab <- as.data.table(table(LENGTH = lens))
+    sim_hauls[[length(sim_hauls) + 1L]] <- data.table(
+      SPECIES = 202, YEAR = 2023L, GEAR = g, AREA2 = 510, AREA = 517,
+      MONTH = if (g == "TRW") 2L else 9L, QUARTER = if (g == "TRW") 1L else 3L,
+      CRUISE = 200L + idx, VES_AKR_ADFG = 2000L + idx,
+      HAUL_JOIN = paste0("H", hid), SEX = "1",
+      LENGTH = as.numeric(tab$LENGTH), SUM_FREQUENCY = as.numeric(tab$N),
+      EXTRAPOLATED_WEIGHT = 12000, NUMB = 4000, SOURCE = "DOMESTIC"
+    )
+    hid <- hid + 1L
+  }
+}
+
+# Year 2024: Clustered TRW + Single-Haul (H=1) TRW + Low-Sample (18 fish) POT
+for (idx in 1:4) {
+  mu_v <- c(42, 48, 60, 68)[idx]
+  for (h in 1:2) {
+    lens <- pmax(20L, pmin(105L, as.integer(round(rnorm(50, mean = mu_v, sd = 2.5)))))
+    tab <- as.data.table(table(LENGTH = lens))
+    sim_hauls[[length(sim_hauls) + 1L]] <- data.table(
+      SPECIES = 202, YEAR = 2024L, GEAR = "TRW", AREA2 = 510, AREA = 517,
+      MONTH = 2L, QUARTER = 1L, CRUISE = 300L + idx, VES_AKR_ADFG = 3000L + idx,
+      HAUL_JOIN = paste0("H", hid), SEX = "1",
+      LENGTH = as.numeric(tab$LENGTH), SUM_FREQUENCY = as.numeric(tab$N),
+      EXTRAPOLATED_WEIGHT = 10000, NUMB = 3500, SOURCE = "DOMESTIC"
+    )
+    hid <- hid + 1L
+  }
+}
+
+# H=1, V=1 edge stratum (45 fish @ ~78 cm)
+lens_h1 <- pmax(20L, pmin(105L, as.integer(round(rnorm(45, mean = 78, sd = 3.0)))))
+tab_h1 <- as.data.table(table(LENGTH = lens_h1))
+sim_hauls[[length(sim_hauls) + 1L]] <- data.table(
+  SPECIES = 202, YEAR = 2024L, GEAR = "TRW", AREA2 = 520, AREA = 521,
+  MONTH = 3L, QUARTER = 1L, CRUISE = 399L, VES_AKR_ADFG = 3999L,
+  HAUL_JOIN = paste0("H", hid), SEX = "1",
+  LENGTH = as.numeric(tab_h1$LENGTH), SUM_FREQUENCY = as.numeric(tab_h1$N),
+  EXTRAPOLATED_WEIGHT = 9000, NUMB = 2500, SOURCE = "DOMESTIC"
+)
+hid <- hid + 1L
+
+# Low-sample POT stratum in 2024 (2 vessels x 1 haul x 9 fish = 18 fish total)
+for (v in 1:2) {
+  lens_pot <- pmax(20L, pmin(105L, as.integer(round(rnorm(9, mean = 70 + v * 2, sd = 3.0)))))
+  tab_pot <- as.data.table(table(LENGTH = lens_pot))
+  sim_hauls[[length(sim_hauls) + 1L]] <- data.table(
+    SPECIES = 202, YEAR = 2024L, GEAR = "POT", AREA2 = 510, AREA = 517,
+    MONTH = 9L, QUARTER = 3L, CRUISE = 410L + v, VES_AKR_ADFG = 4100L + v,
+    HAUL_JOIN = paste0("H", hid), SEX = "2",
+    LENGTH = as.numeric(tab_pot$LENGTH), SUM_FREQUENCY = as.numeric(tab_pot$N),
+    EXTRAPOLATED_WEIGHT = 7000, NUMB = 2000, SOURCE = "DOMESTIC"
+  )
+  hid <- hid + 1L
+}
+
+obs_synth <- rbindlist(sim_hauls)
+
+catch_synth <- rbindlist(list(
+  data.table(SPECIES = "PCOD", TONS = 35000, MONTH_WED = "02", GEAR = "TRW", YEAR = 2022L, AREA = 517, SOURCE = "DOMESTIC"),
+  data.table(SPECIES = "PCOD", TONS = 25000, MONTH_WED = "09", GEAR = "POT", YEAR = 2022L, AREA = 517, SOURCE = "DOMESTIC"),
+  data.table(SPECIES = "PCOD", TONS = 35000, MONTH_WED = "02", GEAR = "TRW", YEAR = 2023L, AREA = 517, SOURCE = "DOMESTIC"),
+  data.table(SPECIES = "PCOD", TONS = 25000, MONTH_WED = "09", GEAR = "POT", YEAR = 2023L, AREA = 517, SOURCE = "DOMESTIC"),
+  data.table(SPECIES = "PCOD", TONS = 24000, MONTH_WED = "02", GEAR = "TRW", YEAR = 2024L, AREA = 517, SOURCE = "DOMESTIC"),
+  data.table(SPECIES = "PCOD", TONS = 24000, MONTH_WED = "03", GEAR = "TRW", YEAR = 2024L, AREA = 521, SOURCE = "DOMESTIC"),
+  data.table(SPECIES = "PCOD", TONS = 12000, MONTH_WED = "09", GEAR = "POT", YEAR = 2024L, AREA = 517, SOURCE = "DOMESTIC")
+))
+
+# Synthetic von Bertalanffy observer age specimens (2022-2024)
+age_synth <- rbindlist(lapply(2022:2024, function(yr) {
+  n_oto <- 340L
+  a_true <- sample(2:15, size = n_oto, replace = TRUE, prob = exp(-0.27 * (2:15)))
+  l_obs  <- pmax(20L, pmin(105L, as.integer(round(105 * (1 - exp(-0.16 * (a_true + 0.4))) + rnorm(n_oto, 0, 3.4)))))
+  v_idx  <- sample(1:8, n_oto, replace = TRUE)
+  data.table(
+    YEAR = yr, MONTH = "02", SPECIES = 202,
+    CRUISE = 500L + v_idx,
+    VESSEL = 5000L + v_idx,
+    GEAR = ifelse(v_idx <= 5, "TRW", "POT"),
+    NMFS_AREA = 517, HAUL_JOIN = paste0("HA_", v_idx, "_", sample(1:2, n_oto, replace = TRUE)),
+    SEX = sample(c("F", "M"), n_oto, replace = TRUE),
+    LENGTH = l_obs, AGE = a_true, SOURCE = "DOMESTIC"
+  )
+}))
+
+avwt_synth <- build_avewt_hierarchy(obs_synth)
+
+demo_out <- compute_catch_compositions(
+  all_length_dt = obs_synth,
+  catch_dt      = catch_synth,
+  avwt_tables   = avwt_synth,
+  species       = 202,
+  SEX           = FALSE,
+  min_lengths   = 10L,
+  len_bins      = seq(10.5, 104.5, 1),
+  AGE           = TRUE,
+  age_dt        = age_synth,
+  min_age       = 1L,
+  max_age       = 12L,
+  alk_by_gear   = TRUE,
+  boot_ess      = TRUE,
+  boot_n        = 500L,
+  boot_seed     = 2026L
+)
+```
+
+## Sample Size Diagnostics: `BootESS` vs. `NHAUL` & `NSAMP`
+
+Even though `2022` and `2023` have the **exact same number of hauls (`24`) and measured fish (`1,440`)**, `BootESS` detects the strong intra-vessel school clustering in `2023` and down-weights its effective sample size automatically:
+
+```{r diag-tables}
+len_single_tab <- unique(demo_out$length_single[, .(
+  YEAR, NSAMP, NHAUL, NVESSEL, NSTRATA,
+  BootESS_HM = round(BootESS, 1),
+  BootESS_VR = round(BootESS_VR, 1)
+)])
+knitr::kable(
+  len_single_tab,
+  caption = "Single-Fleet Length Composition Sample Size Metrics & 3-Stage Bootstrap ISS"
+)
+
+len_gear_tab <- unique(demo_out$length_by_gear[, .(
+  YEAR, GEAR, NSAMP, NHAUL, NVESSEL, NSTRATA,
+  BootESS_HM = round(BootESS, 1),
+  BootESS_VR = round(BootESS_VR, 1)
+)])
+knitr::kable(
+  len_gear_tab,
+  caption = "By-Gear Length Composition Sample Size Metrics & 3-Stage Bootstrap ISS"
+)
+
+age_single_tab <- unique(demo_out$age_single[, .(
+  YEAR, NSAMP_AGE, NHAUL_AGE, NVESSEL_AGE,
+  ALK_EXACT_COV  = round(ALK_EXACT_COV, 3),
+  BootESS_AGE_HM = round(BootESS, 1),
+  BootESS_AGE_VR = round(BootESS_VR, 1)
+)])
+knitr::kable(
+  age_single_tab,
+  caption = "Single-Fleet Annual ALK Age Composition Metrics & Coupled 3-Stage Bootstrap ISS"
+)
+
+knitr::kable(
+  demo_out$borrowed_deff[, .(
+    YEAR, GEAR, AREA2, MONTH, YAGM_NHAUL, YAGM_NVESSEL,
+    DEFF_BORROW = round(DEFF_BORROW, 2)
+  )],
+  caption = "Stratum-Level Vessel/Haul Counts & Option A Borrowed Design Effects (DEFF_BORROW)"
+)
+```
+
+## Sensitivity to `min_lengths` (Coverage vs. Precision Trade-off)
+
+Because `min_lengths` is configurable, you can evaluate how retaining vs. dropping lightly sampled strata (such as the 18-fish `2024 POT` stratum representing 20% of 2024 catch) affects `COVERED_CATCH_PROP` and `BootESS`:
+
+```{r min-lengths-sensitivity}
+sens_list <- lapply(c(1L, 15L, 30L), function(ml) {
+  r <- compute_catch_compositions(
+    all_length_dt = obs_synth, catch_dt = catch_synth, avwt_tables = avwt_synth,
+    species = 202, SEX = FALSE, min_lengths = ml, len_bins = seq(10.5, 104.5, 1),
+    AGE = FALSE, boot_ess = TRUE, boot_n = 300L, boot_seed = 2026L
+  )
+  cov24 <- attr(r, "catch_coverage")[YEAR == 2024]
+  ess24 <- unique(r[[1]][YEAR == 2024, .(NSAMP, NHAUL, NVESSEL, BootESS = round(BootESS, 1))])
+  cbind(data.table(min_lengths = ml), cov24[, .(COVERED_CATCH_PROP = round(COVERED_CATCH_PROP, 3), N_STRATA_KEPT)], ess24)
+})
+knitr::kable(
+  rbindlist(sens_list),
+  caption = "Year 2024 Sensitivity Across `min_lengths` Thresholds (18-Fish POT Stratum Carries 20% of Blend Catch)"
+)
+```
+
+## Diagnostic Plots: Length Comps, Age Comps, and Effective Sample Sizes
+
+```{r diagnostic-plots, fig.height=8.2}
+op <- par(mfrow = c(2, 2), mar = c(4.2, 4.4, 2.8, 1.2))
+cols_yr <- c("2022" = "#1b9e77", "2023" = "#d95f02", "2024" = "#7570b3")
+
+# 1. Single-Fleet Catch-Weighted Length Comps
+lf_s <- demo_out$length_single
+plot(
+  NULL, xlim = c(25, 95), ylim = c(0, max(lf_s$FREQ) * 1.18),
+  xlab = "Length Bin (cm)", ylab = "Catch Proportion",
+  main = "A. Single-Fleet Length Compositions"
+)
+grid(col = "gray88")
+for (yr in c(2022L, 2023L, 2024L)) {
+  sub <- lf_s[YEAR == yr]
+  lines(sub$LENGTH, sub$FREQ, col = cols_yr[as.character(yr)], lwd = 2.2)
+}
+legend(
+  "topright",
+  legend = sprintf("%d (BootESS = %.0f)", len_single_tab$YEAR, len_single_tab$BootESS_HM),
+  col = cols_yr, lwd = 2.4, bty = "n", cex = 0.88
+)
+
+# 2. By-Gear Length Comps in 2024 (TRW vs POT)
+lf_g24 <- demo_out$length_by_gear[YEAR == 2024]
+plot(
+  NULL, xlim = c(25, 95), ylim = c(0, max(lf_g24$FREQ) * 1.18),
+  xlab = "Length Bin (cm)", ylab = "Gear Catch Proportion",
+  main = "B. 2024 By-Gear Length Comps (TRW vs. POT)"
+)
+grid(col = "gray88")
+lines(lf_g24[GEAR == "TRW"]$LENGTH, lf_g24[GEAR == "TRW"]$FREQ, col = "#2b5c8f", lwd = 2.3)
+lines(lf_g24[GEAR == "POT"]$LENGTH, lf_g24[GEAR == "POT"]$FREQ, col = "#c44e52", lwd = 2.3, lty = 2)
+legend(
+  "topright",
+  legend = sprintf(
+    "%s (BootESS = %.1f, Nhaul = %d)",
+    len_gear_tab[YEAR == 2024]$GEAR,
+    len_gear_tab[YEAR == 2024]$BootESS_HM,
+    len_gear_tab[YEAR == 2024]$NHAUL
+  ),
+  col = c("#c44e52", "#2b5c8f")[match(len_gear_tab[YEAR == 2024]$GEAR, c("POT", "TRW"))],
+  lwd = 2.3, lty = c(2, 1)[match(len_gear_tab[YEAR == 2024]$GEAR, c("POT", "TRW"))],
+  bty = "n", cex = 0.85
+)
+
+# 3. Annual ALK Catch-Weighted Age Compositions
+af_mat <- dcast(demo_out$age_single, AGE ~ YEAR, value.var = "FREQ")
+bar_mat <- t(as.matrix(af_mat[, -1]))
+colnames(bar_mat) <- ifelse(af_mat$AGE == 12, "12+", as.character(af_mat$AGE))
+barplot(
+  bar_mat, beside = TRUE, col = cols_yr[rownames(bar_mat)], border = NA,
+  xlab = "Age (years, 12+ plus group)", ylab = "Catch Proportion",
+  main = "C. Annual ALK Age Compositions"
+)
+grid(nx = NA, ny = NULL, col = "gray88")
+legend(
+  "topright",
+  legend = sprintf("%d (Age BootESS = %.0f)", age_single_tab$YEAR, age_single_tab$BootESS_AGE_HM),
+  fill = cols_yr, border = NA, bty = "n", cex = 0.88
+)
+
+# 4. Comparison of Sample Size Metrics (Log10 Scale)
+samp_mat <- rbind(
+  `Measured Fish (NSAMP)` = len_single_tab$NSAMP,
+  `Length BootESS (HM)`   = len_single_tab$BootESS_HM,
+  `Sampled Hauls (NHAUL)` = len_single_tab$NHAUL
+)
+colnames(samp_mat) <- as.character(len_single_tab$YEAR)
+barplot(
+  samp_mat, beside = TRUE, log = "y", ylim = c(1, 3000),
+  col = c("#94a3b8", "#1b6ca8", "#eab308"), border = NA,
+  xlab = "Year", ylab = "Sample Size (log scale)",
+  main = "D. NSAMP vs. BootESS vs. NHAUL"
+)
+grid(nx = NA, ny = NULL, col = "gray88")
+legend("topright", legend = rownames(samp_mat), fill = c("#94a3b8", "#1b6ca8", "#eab308"), border = NA, bty = "n", cex = 0.82)
+
+par(op)
+```
+
+---
+
+# Production Stock Synthesis Workflow & Confidentiality Safeguards
+
+<div class="warn-box">
+**MSA Confidentiality & Credential Security:** Always run live database pulls in an external RStudio or Positron session (`Sys.setenv(FMA_DATA_MODE = "confidential")`) using `fma_connect_afsc()` and `fma_connect_akfin()` so passwords stay in Windows Credential Manager (`keyring`) and never enter `.GlobalEnv` or version control. Write any unscreened or vessel/haul-identifiable R objects exclusively to `outputs/confidential/`.
+</div>
+
+## Complete Production Template (Single-Fleet & Multi-Gear SS3 Formatting)
+
+```{r ss3-production-template, eval=FALSE}
+library(data.table)
+library(fmacomp)
+
+# 1. Authenticate via Windows Credential Manager (run in local interactive R session)
+Sys.setenv(FMA_DATA_MODE = "confidential")
+afsc  <- fma_connect_afsc()   # Uses 'afsc' keyring entry
+akfin <- fma_connect_akfin()  # Uses 'akfin' keyring entry
+
+# 2. Pull & compute catch-weighted Length + Age compositions with 3-stage Bootstrap ISS
+ss3_bins <- seq(0.5, 119.5, 1)
+
+pcod_comp <- FMA_ISS(
+  species           = 202,
+  species_catch     = "PCOD",
+  for_species_catch = "PACIFIC COD",
+  sp_area           = "BS",
+  ly                = 2024,
+  SEX               = FALSE,
+  PORT              = TRUE,
+  min_lengths       = 10L,
+  len_bins          = ss3_bins,
+  AGE               = TRUE,
+  min_age           = 0L,
+  max_age           = 20L,
+  alk_by_gear       = TRUE,
+  boot_ess          = TRUE,
+  boot_n            = 500L,
+  boot_seed         = 2024L
+)
+
+# 3A. Format Single-Fleet Length Composition for Stock Synthesis 3.30 (`Nsamp = BootESS`):
+lf_1flt_wide <- dcast(pcod_comp$length_single, YEAR + BootESS ~ LENGTH, value.var = "FREQ")
+SS3_FSH_LCOMP_1FLT <- data.frame(
+  Year   = lf_1flt_wide$YEAR,
+  Seas   = 1L,
+  FltSvy = 1L,
+  Gender = 0L,
+  Part   = 0L,
+  Nsamp  = round(lf_1flt_wide$BootESS, 1),
+  lf_1flt_wide[, -(1:2)],
+  check.names = FALSE
+)
+
+# 3B. Format Multi-Gear (TRW=1, HAL=2, POT=3) Length Composition for Stock Synthesis 3.30:
+lf_gear_dt <- copy(pcod_comp$length_by_gear)
+lf_gear_dt[, FltSvy := fcase(GEAR == "TRW", 1L, GEAR == "HAL", 2L, GEAR == "POT", 3L)]
+lf_gear_wide <- dcast(lf_gear_dt, FltSvy + YEAR + BootESS ~ LENGTH, value.var = "FREQ")
+setorder(lf_gear_wide, FltSvy, YEAR)
+SS3_FSH_LCOMP_3FLT <- data.frame(
+  Year   = lf_gear_wide$YEAR,
+  Seas   = 1L,
+  FltSvy = lf_gear_wide$FltSvy,
+  Gender = 0L,
+  Part   = 0L,
+  Nsamp  = round(lf_gear_wide$BootESS, 1),
+  lf_gear_wide[, -(1:3)],
+  check.names = FALSE
+)
+
+# 4. Format Single-Fleet Marginal Fishery Age Composition for Stock Synthesis 3.30:
+af_1flt_wide <- dcast(pcod_comp$age_single, YEAR + BootESS ~ AGE, value.var = "FREQ")
+SS3_FSH_ACOMP_1FLT <- data.frame(
+  Year    = af_1flt_wide$YEAR,
+  Seas    = 1L,
+  FltSvy  = 1L,
+  Gender  = 0L,
+  Part    = 0L,
+  Ageerr  = 1L,
+  Lbin_lo = -1L,
+  Lbin_hi = -1L,
+  Nsamp   = round(af_1flt_wide$BootESS, 1),
+  af_1flt_wide[, -(1:2)],
+  check.names = FALSE
+)
+
+# 5. Review QA diagnostics & archive confidential run output safely
+print(pcod_comp$catch_coverage)
+saveRDS(pcod_comp, file = "outputs/confidential/bs_pcod_catch_comp_2024.rds")
+
+DBI::dbDisconnect(afsc)
+DBI::dbDisconnect(akfin)
+```
+
+---
+
+# Literature Cited
+
+* Cochran, W. G. (1977). *Sampling Techniques* (3rd ed.). John Wiley & Sons.
+* Hulson, P.-J. F., Hanselman, D. H., & Quinn, T. J. II (2011). Effects of process and observation errors on effective sample size of fishery and survey age and length composition using variance ratio and likelihood methods. *ICES Journal of Marine Science*, 68(7), 1548--1557.
+* Hulson, P.-J. F., Hanselman, D. H., & Quinn, T. J. II (2012). Determining effective sample size in integrated age-structured assessment models. *ICES Journal of Marine Science*, 69(2), 281--292.
+* Kimura, D. K. (1977). Statistical assessment of the age-length key. *Journal of the Fisheries Research Board of Canada*, 34(3), 317--324.
+* McAllister, M. K., & Ianelli, J. N. (1997). Bayesian stock assessment using catch-age data and the sampling -- importance resampling algorithm. *Canadian Journal of Fisheries and Aquatic Sciences*, 54(2), 284--300.
+* Pennington, M., & Vølstad, J. H. (1994). Assessing the effect of intra-haul correlation and variable density on estimates of population characteristics from marine surveys. *Biometrics*, 50(3), 725--732.
+* Stewart, I. J., & Hamel, O. S. (2014). Bootstrapping of sample sizes for length- or age-composition data used in stock assessments. *Canadian Journal of Fisheries and Aquatic Sciences*, 71(4), 581--588.
+* Thorson, J. T., Johnson, K. F., Methot, R. D., & Taylor, I. G. (2017). Model-based estimates of effective sample size in stock assessment models using the Dirichlet-multinomial distribution. *Fisheries Research*, 192, 84--93.
