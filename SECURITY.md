@@ -1,6 +1,6 @@
 # FMA Observer Project — Security & Confidentiality Guide
 
-This workspace is hardened for developing R and Python applications that access **confidential NOAA/AFSC Fisheries Monitoring and Analysis (FMA) observer data** and authenticated Oracle/ODBC databases (`AFSC`, `NORPAC`, `AKFIN`).
+This workspace is hardened for developing R packages and workflows that access **confidential NOAA/AFSC Fisheries Monitoring and Analysis (FMA) observer data** and authenticated Oracle/ODBC databases (`AFSC`, `NORPAC`, `AKFIN`).
 
 ---
 
@@ -27,23 +27,16 @@ Open **Antigravity Settings** and verify these workspace boundaries are active:
 
 Open **your own external terminal** (Windows PowerShell, RStudio, or Positron — **not** this AI chat) and store your database credentials in Windows Credential Manager:
 
-### Option A — From R (RStudio / Positron Console)
+### From R (RStudio / Positron Console)
 ```r
 install.packages(c("keyring", "DBI", "odbc"))
 source("scripts/setup_credentials.R")
 
-setup_fma_credential("fma_oracle_afsc")   # Prompts in masked OS password dialog
-setup_fma_credential("fma_oracle_akfin")  # Optional second database
+setup_fma_credential("afsc")   # Prompts in masked OS password dialog
+setup_fma_credential("akfin")  # Second database connection
 ```
 
-### Option B — From Python (External PowerShell)
-```powershell
-py -3 -m pip install keyring pyodbc
-py -3 scripts/setup_credentials.py --service fma_oracle_afsc
-py -3 scripts/setup_credentials.py --service fma_oracle_akfin
-```
-
-> Both R `keyring` and Python `keyring` use the native Windows Credential Vault (`Control Panel > Credential Manager > Windows Credentials`), where you can rotate or delete entries anytime.
+> R `keyring` uses the native Windows Credential Vault (`Control Panel > Credential Manager > Windows Credentials`), where you can rotate or delete entries anytime.
 
 ---
 
@@ -52,12 +45,11 @@ py -3 scripts/setup_credentials.py --service fma_oracle_akfin
 | Mode | Environment Variable | Used By | Data Folder | Live Oracle DB |
 | :--- | :--- | :--- | :--- | :--- |
 | **Synthetic (Default)** | `FMA_DATA_MODE=synthetic` | AI Agent, CI, Unit Tests, UI Prototyping | `data/synthetic/` | Blocked |
-| **Confidential** | `FMA_DATA_MODE=confidential` | **You only**, in external RStudio / Positron / PowerShell | `data/confidential/` | Enabled via `keyring` |
+| **Confidential** | `FMA_DATA_MODE=confidential` | **You only**, in external RStudio / Positron / R terminal | `data/confidential/` | Enabled via `keyring` |
 
 ### Using in R
 ```r
-source("R/db_connect.R")
-source("R/confidentiality.R")
+library(fmacomp)
 
 # Default ("synthetic"): reads data/synthetic/mock_summary.rds
 hauls <- fma_load_extract("mock_summary.rds")
@@ -73,26 +65,8 @@ safe_table <- fma_screen_summary(
 
 # In YOUR OWN external R session when ready to query live Oracle or data/confidential/:
 # Sys.setenv(FMA_DATA_MODE = "confidential")
-# con <- fma_connect_oracle(service = "fma_oracle_afsc", dsn = "AFSC")
-```
-
-### Using in Python
-```python
-import sys
-sys.path.insert(0, "src")
-from fma_sec import load_extract, screen_summary, create_oracle_odbc_connection
-
-# Default ("synthetic"): reads data/synthetic/mock_summary.rds
-hauls = load_extract("mock_summary.rds")
-records = hauls.to_dict("records") if hasattr(hauls, "to_dict") else hauls
-
-safe_table = screen_summary(
-    records,
-    group_cols=["NMFS_AREA", "GEAR_TYPE"],
-    value_cols=["OFFICIAL_TOTAL_CATCH_MT", "EXTRAPOLATED_WEIGHT_KG"],
-    vessel_col="VESSEL_ID",
-    processor_col="PROCESSOR_ID",
-)
+# afsc  <- fma_connect_afsc()
+# akfin <- fma_connect_akfin()
 ```
 
 ---

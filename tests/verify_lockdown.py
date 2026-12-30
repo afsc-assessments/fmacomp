@@ -1,11 +1,10 @@
 """
 Automated verification suite for the FMA Confidential Lockdown setup.
 Tests:
-  1. Synthetic dataset generation & loading (Python + R)
-  2. MSA Rule-of-Three confidentiality suppression (Python + R)
-  3. Refusal to connect to live DB when FMA_DATA_MODE='synthetic'
-  4. Antigravity PreToolUse security_gate.py deny/allow rules
-  5. Git repository initialization, .gitignore coverage, and core.hooksPath
+  1. Synthetic dataset loading & MSA Rule-of-Three confidentiality suppression (R)
+  2. Refusal to connect to live DB when FMA_DATA_MODE='synthetic' (R)
+  3. Antigravity PreToolUse security_gate.py deny/allow rules
+  4. Git repository initialization, .gitignore coverage, and core.hooksPath
 """
 
 from __future__ import annotations
@@ -16,9 +15,6 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "python"))
-
-from fma_sec import get_data_mode, get_oracle_credentials, load_extract, screen_summary  # noqa: E402
 
 
 def run_security_gate(payload: dict) -> dict:
@@ -30,40 +26,6 @@ def run_security_gate(payload: dict) -> dict:
         check=True,
     )
     return json.loads(proc.stdout)
-
-
-def test_python_synthetic_and_rule_of_three() -> None:
-    assert get_data_mode() == "synthetic"
-    rows = load_extract("mock_summary.rds")
-    records = rows.to_dict("records") if hasattr(rows, "to_dict") else rows
-    assert len(records) == 55
-
-    summary = screen_summary(
-        records,
-        group_cols=["NMFS_AREA", "GEAR_TYPE"],
-        value_cols=["OFFICIAL_TOTAL_CATCH_MT", "EXTRAPOLATED_WEIGHT_KG"],
-        vessel_col="VESSEL_ID",
-        processor_col="PROCESSOR_ID",
-    )
-    by_area = {int(r["NMFS_AREA"]): r for r in summary}
-
-    # Area 610 has 5 vessels & 4 processors -> non-confidential
-    assert by_area[610]["IS_CONFIDENTIAL"] is False
-    assert by_area[610]["VESSEL_COUNT_PUBLIC"] == 5
-    assert by_area[610]["OFFICIAL_TOTAL_CATCH_MT"] is not None
-
-    # Area 630 has 2 vessels & 2 processors -> confidential (masked!)
-    assert by_area[630]["IS_CONFIDENTIAL"] is True
-    assert by_area[630]["VESSEL_COUNT_PUBLIC"] is None
-    assert by_area[630]["OFFICIAL_TOTAL_CATCH_MT"] is None
-
-    # Live credentials must raise PermissionError in synthetic mode
-    try:
-        get_oracle_credentials("fma_oracle_afsc")
-        raise AssertionError("Expected PermissionError in synthetic mode!")
-    except PermissionError:
-        pass
-    print("[PASS] Python dual-mode loader, credential lock, & Rule-of-3 screening verified.")
 
 
 def test_security_gate_hook() -> None:
@@ -163,7 +125,9 @@ def test_r_helpers() -> None:
         "r610 <- s[s$NMFS_AREA == 610, ]; r630 <- s[s$NMFS_AREA == 630, ]; "
         "stopifnot(!r610$IS_CONFIDENTIAL, !is.na(r610$OFFICIAL_TOTAL_CATCH_MT)); "
         "stopifnot(r630$IS_CONFIDENTIAL, is.na(r630$OFFICIAL_TOTAL_CATCH_MT)); "
-        "cat('[PASS] R dual-mode loader & Rule-of-3 screening verified.\\n')"
+        "err <- tryCatch({ fma_connect_afsc(); FALSE }, error = function(e) TRUE); "
+        "stopifnot(isTRUE(err)); "
+        "cat('[PASS] R dual-mode loader, credential lock, & Rule-of-3 screening verified.\\n')"
     )
     res = subprocess.run(
         [rscript, "--vanilla", "-e", r_code],
@@ -214,7 +178,6 @@ def test_git_ignore_and_hooks() -> None:
 
 
 if __name__ == "__main__":
-    test_python_synthetic_and_rule_of_three()
     test_security_gate_hook()
     test_r_helpers()
     test_git_ignore_and_hooks()

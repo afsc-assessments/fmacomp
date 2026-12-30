@@ -7,7 +7,7 @@
 # Required package: install.packages("keyring")
 # =============================================================================
 
-setup_fma_credential <- function(service = "fma_oracle_afsc") {
+setup_fma_credential <- function(service = "afsc") {
   if (!requireNamespace("keyring", quietly = TRUE)) {
     stop("Package 'keyring' is required. Install it with: install.packages('keyring')", call. = FALSE)
   }
@@ -31,5 +31,5 @@ setup_fma_credential <- function(service = "fma_oracle_afsc") {
 }
 
 if (interactive()) {
-  message("Run `setup_fma_credential('fma_oracle_afsc')` or `setup_fma_credential('fma_oracle_akfin')` to store your DB password securely.")
+  message("Run `setup_fma_credential('afsc')` or `setup_fma_credential('akfin')` to store your DB password securely.")
 }
