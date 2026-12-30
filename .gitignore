@@ -68,6 +68,14 @@ odbc.ini
 !inst/**
 !man/**
 !tests/**
+!src/**
+
+# Compiled C shared objects / build artifacts
+src/*.o
+src/*.dll
+src/*.so
+src/*.rds
+src/*.def
 
 # R CMD build / check artifacts
 /*.tar.gz

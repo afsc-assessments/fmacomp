@@ -45,4 +45,8 @@ WHERE norpac.DEBRIEFED_AGE.NMFS_AREA
     -- insert region
   AND norpac.DEBRIEFED_AGE.SPECIES
     -- insert species
-ORDER BY norpac.DEBRIEFED_AGE.YEAR
+  AND norpac.DEBRIEFED_AGE.YEAR
+    -- insert max_age_year
+  AND norpac.DEBRIEFED_AGE.AGE IS NOT NULL
+  AND norpac.DEBRIEFED_AGE.LENGTH > 0
+  AND norpac.DEBRIEFED_AGE.GEAR IN (1,2,3,4,5,6,7,8,9,10,11,68)

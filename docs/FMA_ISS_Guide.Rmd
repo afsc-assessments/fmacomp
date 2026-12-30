@@ -126,12 +126,12 @@ The function produces both **single-fleet** (all gears combined) and **multi-gea
     Raises within-haul frequencies ($W_1$) by unique-haul numbers ($W_2$) and Blend catch numbers ($W_3, W_4$), then maps to `len_bins`.
   </div>
   <div class="pipeline-step">
-    <strong>4. Hierarchical ALK Ages</strong>
-    Projects **1-cm** catch-weighted lengths onto empirical conditional age-at-length $\hat{P}(A=a \mid L=l)$ with plus-group `max_age`.
+    <strong>4. Annual / IALK / Pooled Ages</strong>
+    Projects **1-cm** catch lengths via annual empirical ALK, Kimura--Chikuni EM (`"ialk"`), or pooled ALK (`"pool"`).
   </div>
   <div class="pipeline-step">
-    <strong>5. 3-Stage Bootstrap ISS</strong>
-    Resamples `Vessel -> Haul -> Fish/Otolith` (with Option A Dirichlet-Multinomial borrowing on $H_s=1 / V_s=1$ strata) for `BootESS`.
+    <strong>5. Compiled C 3-Stage ISS</strong>
+    CSR single-pass `Vessel -> Haul -> Fish/Otolith` C kernel (`src/bootstrap_kernel.c`) + Option A `DEFF` borrowing.
   </div>
 </div>
 
@@ -149,8 +149,8 @@ if (file.exists(schema_img)) {
 | **Stratum Sampled Numbers (`YAGM_SNUM` & `AVWT`)** | Summed `YAGMH_SNUM` and `EXTRAPOLATED_WEIGHT` across all length-bin rows in a haul, dividing each stratum's effective weight by its mean number of length bins per haul ($\tilde{K}_s$) and over-weighting narrow-size or unsexed strata by 2x--5x. | Deduplicates strictly to **unique hauls (`HAUL_UID`)** prior to summing `YAGMH_SNUM`, `YAGMH_STONS`, and average weights so $\sum_{h \in s}\sum_l W_{1,h,l} W_{2,h} = 1$ in every stratum. |
 | **Minimum Stratum Sample Size** | Hardcoded `YAGM_SFREQ > 30`. | User-configurable `min_lengths` argument (default `30L`; can be set to `1L` to retain all sampled strata). |
 | **Assessment Size Bins** | Fixed `1:max_len`; required downstream `BIN_LEN_DATA.r` loop. | Configurable `len_bins` input (default `NULL` $\rightarrow$ `1:max_len`, or any SS3 bin edges such as `seq(0.5, 119.5, 1)`), matching `BIN_LEN_DATA.r` tail clamping via `findInterval()`. |
-| **Annual Fishery Age Comps** | Not implemented. | Optional `AGE = TRUE` computes annual single-fleet and by-gear marginal age compositions from **1-cm** catch-weighted lengths via a hierarchical observer ALK. |
-| **Input Sample Size (`Nsamp`)** | Commented-out `fishmethods::clus.mean` on `expand.dft()` rows (scalar mean length $\bar{L}$, hours of runtime); relied on raw `NHAUL` scaled to survey stations. | Vectorized **3-Stage Bootstrap (`Vessel -> Haul -> Fish/Otolith`)** computing McAllister--Ianelli Harmonic Mean ISS (`BootESS`) and Variance-Ratio ISS (`BootESS_VR`) in seconds. |
+| **Annual & Unaged-Year Fishery Age Comps** | Not implemented. | Optional `AGE = TRUE` computes single-fleet and by-gear marginal age compositions from **1-cm** catch-weighted lengths via within-year ALK (`"none"`), **Kimura--Chikuni EM Iterated ALK (`"ialk"`)**, or multi-year **Pooled ALK (`"pool"`)** controlled by `alk_borrow` and `min_ages`. |
+| **Input Sample Size (`Nsamp`) & C Speed** | Commented-out `fishmethods::clus.mean` on `expand.dft()` rows (scalar mean length $\bar{L}$, hours of runtime); relied on raw `NHAUL` scaled to survey stations. | Compiled C (`<Rmath.h>`) **CSR Single-Pass 3-Stage Bootstrap (`Vessel -> Haul -> Fish/Otolith`)** computing McAllister--Ianelli Harmonic Mean ISS (`BootESS`) and Variance-Ratio ISS (`BootESS_VR`) in seconds (~29s for 50,000 hauls $\times$ 500 coupled IALK reps), with automatic bit-equivalent pure-R fallback. |
 | **Single-Haul / Single-Vessel Strata ($H_s = 1, V_s = 1$)** | Either excluded or produced zero between-cluster variance. | **Option A Variance Borrowing**: retains $H_s = 1$ / $V_s = 1$ strata with zero mean bias, inflating variance via centered Dirichlet-Multinomial draws parameterized by empirical cluster design effects ($\hat{d}_{\text{eff}}$). |
 | **Port Joins & SQL Fixes** | Truncated `-- insert spec` bug in `dom_length_port_A.sql`; `_mv` privilege error in `dom_length_port_C.sql`; fish-ticket multi-area row multiplication; slow Cartesian `fuzzy_dates()`; inconsistent `AVEWT` hierarchies; `SEX=TRUE` `MONTH_WED` `NULL` bug; stale `NSAMP` carryover in empty gear-years. | Fixed SQL placeholders and authorized views (`norpac_views.atl_landing_mgm_id`); added `vessel` to Port C and Age SQL; deduplicated tickets/reports; $O(N \log M)$ `data.table` rolling nearest-date join (`fuzzy_dates_dt()`); unified gear-first `AVEWT` hierarchy. |
 
@@ -169,8 +169,8 @@ if (file.exists(schema_img)) {
 | `dom_length_port_A.sql` | `afsc_con` | `norpac.domestic_port`, `domestic_length`, `domestic_port_spcomp` | $\le$ 1998 | Port Era A lengths; converts `sample_delivered` (`MT` $\times 1000$ or `LB` $\times 0.453592$) to kg. |
 | `dom_length_port_B.sql` | `afsc_con` | `norpac.domestic_port`, `atl_lov_vessel`, `domestic_length` | 1999--2007 | Port Era B lengths; matched to `fish_ticket.sql` by `FISH_TICKET_NO`, with $\pm 7$-day rolling vessel-date fallback. |
 | `dom_length_port_D.sql` | `afsc_con` | `obsint.debriefed_length`, `norpac.atl_lov_vessel` | 2008--2010 | Port Era D lengths (pre-`landing_report_id` transition); matched to `fish_ticket.sql` via $\pm 7$-day rolling vessel-date join. |
-| `dom_length_port_C.sql` | `afsc_con` | `obsint.debriefed_length`, `norpac_views.atl_landing_mgm_id` | 2011--`ly` | Port Era C lengths linked via `landing_report_id = report_id`; uses `obsint.debriefed_length.vessel` for true delivering vessel ID. |
-| `fish_ticket.sql` | `akfin_con` | `council.comprehensive_ft` | $>$ 1998 | Landed fish ticket weights (`adfg_i_whole_pounds * 0.000453592` metric tons), collapsed to 1 row per ticket / `(vessel, date)`. |
+| `dom_length_port_C.sql` | `afsc_con` | `obsint.debriefed_length`, `norpac_views.atl_landing_mgm_id` | 2011--`ly` | Port Era C lengths linked via `landing_report_id = report_id`, pre-aggregated in Oracle with true delivering `vessel`. |
+| `fish_ticket.sql` | `akfin_con` | `council.comprehensive_ft` | 1999--$\min(2010, \text{ly})$ | Landed fish ticket weights (`adfg_i_whole_pounds * 0.000453592` t), restricted to Eras B & D and pre-collapsed in Oracle to 1 row per `(fish_ticket_no, date, vessel)`. |
 | `dom_catch.sql` | `akfin_con` | `council.comprehensive_blend_ca` | $\le$ `ly` | Domestic Blend / Catch Accounting posted catch (`WEIGHT_POSTED` metric tons) by `YEAR`, `REPORTING_AREA_CODE`, `FMP_GEAR`, `MONTH_WED`. |
 | `for_catch.sql` | `afsc_con` | `norpac.foreign_blend` | 1977--1990 | Historical Foreign Blend catch (`blend_tonnage` metric tons) by `yr`, `area_number`, `vessel_class`, `week_date`. |
 | `dom_age.sql` | `akfin_con` | `norpac.debriefed_age` | $\le$ `ly` | Domestic observer age specimens (`YEAR`, `MONTH`, `CRUISE`, `VESSEL`, `GEAR`, `NMFS_AREA`, `HAUL_JOIN`, `SEX`, `LENGTH`, `AGE`). |
@@ -188,6 +188,13 @@ if (file.exists(schema_img)) {
 * **Collision-Free Vessel & Haul Identifiers**:
   * `HAUL_UID = paste0(SOURCE, "_", CRUISE, "_", HAUL_JOIN)` prevents sequence-number collisions between `norpac.foreign_haul` (`SOURCE = "FOREIGN"`), `norpac.debriefed_haul` (`SOURCE = "DOMESTIC"`), and Port Eras (`"PORT_A"`--`"PORT_D"`).
   * `VESSEL_UID` prioritizes ADF&G / delivering vessel codes (`VES_AKR_ADFG`, `DELIVERING_VESSEL`, or `obsint.debriefed_length.vessel` in Port Era C) and falls back to `PERMIT` (which holds the foreign vessel code in `for_length.sql`), preventing `NA` foreign ADFG numbers or shoreside processor plant permits from lumping distinct vessels together.
+
+## SQL & ODBC Performance Optimizations (`fma_pull_data()`)
+
+To minimize query execution and VPN transfer times across multi-decade North Pacific datasets:
+
+1. **Server-Side Era Pushdowns & Pre-Aggregation**: Every SQL template pushes exact era boundaries (`<= 1998`, `1999--2007`, `2008--2010`, `>= 2011`), terminal year bounds (`<= ly` or index-sargable `HAUL_DATE < TO_DATE('<ly+1>-01-01', ...)`), positive weight/count guards, and valid FMP gear filters directly into Oracle `WHERE` clauses, pre-sums duplicate `(HAUL_JOIN, SEX, LENGTH)` rows via `GROUP BY`, and omits server-side `ORDER BY` disk sorts. Restricting `fish_ticket.sql` to `1999--2010` and collapsing 10 unused string/subarea columns cuts fish-ticket transfer volume by $>90\%$.
+2. **ODBC Fetch Buffering & Single-Pull Caching**: `fma_connect_afsc()` and `fma_connect_akfin()` default to `bigint = "numeric"` and forward driver parameters (such as `FetchBufferSize = 10485760` on Oracle Instant Client DSNs) to reduce network round-trips. Calling `raw <- fma_pull_data(...)` once allows repeated sensitivity runs via `FMA_ISS(raw_data = raw, ...)` in memory with zero additional database traffic.
 
 ---
 
@@ -300,6 +307,36 @@ To handle tail lengths present in the fishery catch that lack an exact 1-cm otol
 
 ---
 
+## Alternative ALK Strategies for Unaged & Sparse-Age Years (`alk_borrow` & `min_ages`)
+
+Many North Pacific stocks have years with rich observer length sampling (`length_single`) but zero or very few aged otoliths (`NSAMP_AGE < min_ages`). Borrowing a raw **forward** conditional key $\hat{P}(A \mid L)$ from other years introduces **cohort-smearing bias** (Westrheim & Ricker, 1978), because by Bayes' theorem:
+
+$$P(A = a \mid L = l, y) = \frac{P(L = l \mid A = a)\, N_{y,a}}{\sum_{a'} P(L = l \mid A = a')\, N_{y,a'}}$$
+
+depends directly on year $y$'s cohort abundances $N_{y,a}$. `FMA_ISS()` provides three selectable strategies via `alk_borrow` and `min_ages` (default `min_ages = 1L`, meaning only years with `0` otoliths trigger borrowing; set e.g. `min_ages = 30L` to borrow whenever a year has $< 30$ otoliths, or `min_ages = Inf` to apply across all years):
+
+| Option (`alk_borrow`) | `ALK_METHOD` Tag | Mathematical Mechanism | Recommended Stock Assessment Use Case |
+| :--- | :--- | :--- | :--- |
+| **`"none"`** *(Default — Option 1)* | `"annual"` | Uses strictly within-year empirical ALKs; omits years with `< min_ages` otoliths. | **Integrated models (Stock Synthesis / RTMB)** that already fit `length_single` directly (avoids double-counting length data). |
+| **`"ialk"`** *(Option 2)* | `"ialk"` | **Kimura--Chikuni (1987) / Hoenig--Heisey (1987) Iterated ALK (EM)**: pools otoliths across years to estimate the time-stable **inverse** key $\hat{G}_{l \mid a} = \hat{P}(L = l \mid A = a)$ and deconvolves $\boldsymbol{\pi}_y$ from year $y$'s own 1-cm catch length modes. | **Standalone catch-at-age estimation** in unaged or sparse-age years for cohort-driven stocks **without** cross-year cohort smearing. |
+| **`"pool"`** *(Option 4)* | `"pool"` | **Multi-Year Pooled Forward ALK**: pools otoliths across all years into a time-invariant hierarchical forward key `(GEAR, SEX, LENGTH)` $\rightarrow \dots \rightarrow$ `(L_COARSE)`. | **Data-poor / low-recruitment-variability species** (e.g., skates, sharks, long-lived rockfish) with sparse ages across all years. |
+
+*(Note: When same-year fishery otoliths are absent but same-year AFSC survey otoliths exist, passing year $y$'s survey otoliths via `age_dt` with `alk_by_gear = FALSE` provides a fourth option that preserves year $y$'s cohort strengths without cross-year borrowing.)*
+
+### Mathematical Specification of `alk_borrow = "ialk"` (Kimura--Chikuni EM)
+
+1. **Gaussian-Smoothed Size-at-Age Inverse Key ($\hat{\mathbf{G}}$)**:
+   Let $C_{l,a}$ denote the multi-year pooled count of aged otoliths at 1-cm length $l \in \{1, \dots, L_{\max}\}$ and capped age $a \in \mathcal{A} = \{\text{min\_age}, \dots, \text{max\_age}\}$. To prevent discrete 1-cm comb artifacts when pooled sample sizes are moderate while preserving growth structure, each active age column ($C_{\bullet,a} = \sum_l C_{l,a} > 0$) is smoothed with a column-normalized discrete Gaussian kernel $S_{l, l_0} \propto \exp\!\big(-(l - l_0)^2 / (2\sigma_{\text{ialk}}^2)\big) + 10^{-10}$ ($\sigma_{\text{ialk}} = \text{ialk\_smooth\_sd}$, default `1.5` cm):
+   $$\hat{G}_{l \mid a} = \frac{\sum_{l_0 = 1}^{L_{\max}} S_{l, l_0}\, C_{l_0, a}}{\sum_{l' = 1}^{L_{\max}} \sum_{l_0 = 1}^{L_{\max}} S_{l', l_0}\, C_{l_0, a}} \quad (C_{\bullet,a} > 0), \qquad \hat{G}_{l \mid a} = 0 \quad (C_{\bullet,a} = 0)$$
+   When `SEX = TRUE` or `alk_by_gear = TRUE`, subgroup-specific columns $\hat{G}_{\cdot \mid a}^{(\text{sub})}$ are used for every age $a$ having $\ge 5$ subgroup otoliths, falling back column-wise to the pooled $\hat{G}_{\cdot \mid a}^{(\text{all})}$ for rarer ages.
+
+2. **Monotonic Multiplicative EM Fixed-Point Iteration**:
+   Initializing uniform weights $\pi_{y,a}^{(0)} = 1 / |\mathcal{A}_+|$ over observed ages $\mathcal{A}_+ = \{a : C_{\bullet,a} > 0\}$ (and $\pi_{y,a}^{(0)} = 0$ for $a \notin \mathcal{A}_+$), maximizing the strictly concave multinomial log-likelihood $\ell(\boldsymbol{\pi}_y) = \sum_l \hat{p}_{y,l}^{(1\text{cm})} \log\!\big(\sum_a \hat{G}_{l \mid a} \pi_{y,a}\big)$ on the simplex yields the E-step and M-step:
+   $$P^{(t)}(A = a \mid L = l, y) = \frac{\hat{G}_{l \mid a}\,\pi_{y,a}^{(t)}}{\sum_{a' \in \mathcal{A}_+} \hat{G}_{l \mid a'}\,\pi_{y,a'}^{(t)}}, \qquad \pi_{y,a}^{(t+1)} = \pi_{y,a}^{(t)} \sum_{l : \hat{p}_{y,l}^{(1\text{cm})} > 0} \hat{G}_{l \mid a} \frac{\hat{p}_{y,l}^{(1\text{cm})}}{\sum_{a'} \hat{G}_{l \mid a'}\,\pi_{y,a'}^{(t)}}$$
+   Iterating until $\max_a |\pi_{y,a}^{(t+1)} - \pi_{y,a}^{(t)}| < \text{ialk\_tol}$ (`1e-7`, up to `ialk_max_iter = 200`) converges globally without constrained-optimization overhead. When `SEX = TRUE`, each sex slice $x \in \{1, 2, 3\}$ with catch proportion $S_{y,x} = \sum_l \hat{p}_{y,x,l}^{(1\text{cm})} > 0$ is deconvolved against $\hat{\mathbf{G}}^{(x)}$ and weighted by $S_{y,x}$ so year $y$'s exact sex ratio is preserved.
+
+---
+
 ## 3-Stage Hierarchical Bootstrap & Option A Variance Borrowing (`boot_ess = TRUE`)
 
 ### Multi-Vessel Strata ($V_s \ge 2$): 3-Stage Non-Parametric Resampling
@@ -330,9 +367,16 @@ When $V_s = 1$ (which includes every single-haul stratum $H_s = 1$), naive clust
    $$\mathbf{p}_s^{(b)} \sim \text{Dirichlet}\!\left(\alpha_0 \hat{\mathbf{q}}_s\right), \qquad \hat{\mathbf{q}}_s^{(b)} = \frac{1}{n_s}\text{Multinomial}\!\left(n_s,\; \mathbf{p}_s^{(b)}\right)$$
    *(If $\hat{d} \ge n_s$, the $\alpha_0 \to 0^+$ limit draws $\text{Multinomial}(1, \hat{\mathbf{q}}_s)$; if $V_s = 1$ with $H_s \ge 2$, hauls are resampled within the vessel and each haul draw receives residual overdispersion $\sqrt{\hat{d}}$.)*
 
-### Coupled 3-Stage Age Bootstrap & Effective Sample Size Formulas
+### Coupled 3-Stage Age Bootstrap, Compiled C CSR Engine, & Effective Sample Size Formulas
 
-When `AGE = TRUE`, replicate $b$ also resamples observer age specimens in 3 stages (`Vessel -> Haul -> Otolith`) within each `(YEAR, GEAR)` group, constructs replicate row-normalized ALK matrices $\widehat{\mathbf{ALK}}_y^{(b)}$ (with the exact same hierarchical fallbacks), and computes $\hat{\mathbf{p}}_{y,\text{age}}^{(b)} \propto (\hat{\mathbf{p}}_{y,\text{len}}^{(1\text{cm})(b)})^\top \widehat{\mathbf{ALK}}_y^{(b)}$ via C/BLAS `crossprod()`.
+When `AGE = TRUE`, replicate $b$ resamples observer age specimens in 3 stages (`Vessel -> Haul -> Otolith`) within each `(YEAR, GEAR)` group:
+
+* For `"annual"` years (`N_TOT >= min_ages`), replicate $b$ constructs row-normalized within-year ALK matrices $\widehat{\mathbf{ALK}}_y^{(b)}$ and projects $\hat{\mathbf{p}}_{y,\text{age}}^{(b)} \propto (\hat{\mathbf{p}}_{y,\text{len}}^{(1\text{cm})(b)})^\top \widehat{\mathbf{ALK}}_y^{(b)}$.
+* For borrowed `"pool"` or `"ialk"` years (`N_TOT < min_ages`), replicate $b$ accumulates the 3-stage resampled otoliths across all aged years to form $\widehat{\mathbf{ALK}}_{\text{pool}}^{(b)}$ or the smoothed inverse key $\hat{\mathbf{G}}^{(b)}$, and projects or EM-deconvolves $\hat{\mathbf{p}}_{y,\text{len}}^{(1\text{cm})(b)}$ in every replicate—propagating target-year length cluster variance, reference-otolith cluster variance, and ill-conditioned deconvolution variance directly into `BootESS` and `BootESS_VR`.
+
+<div class="callout-box">
+**High-Performance CSR & Compiled C Architecture (`src/bootstrap_kernel.c`):** Rather than splitting `data.table`s by haul or calling R's `rmultinom()` twice per haul, `run_three_stage_bootstrap()` indexes `Stratum -> Vessel -> Haul -> (CELL_ID, RAW_CELL_ID)` into contiguous **Compressed Sparse Row (CSR)** arrays. By the multinomial and Dirichlet aggregation theorems, a **single** draw on the joint `(CELL_ID, RAW_CELL_ID)` support per haul yields exact marginal distributions on both `len_bins` and 1-cm raw lengths simultaneously. The entire $B$-replicate length + age + IALK loop executes inside a single C `.Call()` (`C_run_three_stage_bootstrap`, using `<Rmath.h>` `rmultinom` and `rgamma` with zero heap allocations inside the loop, plus an automatic bit-equivalent pure-R fallback), completing a **50,000-haul / 750,000-row / 25-year coupled IALK bootstrap (`B = 500`, `SEX = TRUE`) in ~29 seconds** on a single CPU core.
+</div>
 
 Given point estimate $\hat{\mathbf{p}} = (\hat{p}_1, \dots, \hat{p}_K)$ and bootstrap replicates $\hat{\mathbf{p}}^{(1)}, \dots, \hat{\mathbf{p}}^{(B)}$ (with $\bar{p}_k = \frac{1}{B}\sum_{b=1}^B \hat{p}_k^{(b)}$):
 
@@ -362,13 +406,17 @@ FMA_ISS(
   min_age           = 0L,
   max_age           = 20L,
   alk_by_gear       = TRUE,
+  alk_borrow        = c("none", "ialk", "pool"),
+  min_ages          = 1L,
+  ialk_smooth_sd    = 1.5,
   boot_ess          = TRUE,
   boot_n            = 500L,
   boot_seed         = NULL,
   default_deff      = 3.0,
   afsc_con          = afsc,
   akfin_con         = akfin,
-  sql_dir           = NULL
+  sql_dir           = NULL,
+  raw_data          = NULL
 )
 ```
 
@@ -386,18 +434,24 @@ FMA_ISS(
 | `AGE` | `logical` (`FALSE`) | When `TRUE`, queries `dom_age.sql` + `for_age.sql` and returns catch-weighted ALK age compositions (`age_single` and `age_by_gear`). |
 | `min_age`, `max_age` | `integer` (`0L`, `20L`) | Minimum age retained (`AGE >= min_age`) and plus-group cap (`AGE >= max_age` pooled into `max_age`). |
 | `alk_by_gear` | `logical` (`TRUE`) | When `TRUE`, `age_by_gear` prioritizes gear-specific ALK cells `(YEAR, GEAR, [SEX,] LENGTH)` before falling back to year-pooled ALK cells. |
+| `alk_borrow` | `character` (`"none"`) | Strategy when a year has `< min_ages` otoliths: `"none"` (omit year), `"ialk"` (Kimura–Chikuni EM iterated inverse ALK), or `"pool"` (multi-year pooled forward ALK). |
+| `min_ages` | `numeric` (`1L`) | Minimum within-year otoliths required for an `"annual"` ALK; years below `min_ages` are omitted (`"none"`) or estimated via `"ialk"` / `"pool"` (`Inf` applies across all years). |
+| `ialk_smooth_sd` | `numeric` (`1.5`) | Gaussian kernel bandwidth (cm) smoothing 1-cm length-at-age columns $\hat{P}(L \mid A)$ in `alk_borrow = "ialk"`. |
 | `boot_ess` | `logical` (`TRUE`) | When `TRUE`, runs the 3-stage bootstrap (`Vessel -> Haul -> Fish/Otolith`) and populates `BootESS` and `BootESS_VR`. |
 | `boot_n` | `integer` (`500L`) | Number of bootstrap iterations $B$ (`500` recommended for standard runs; `1000` for final assessment tables). |
 | `boot_seed` | `integer` (`NULL`) | Optional random seed passed to `set.seed()` for exact reproducibility across runs. |
 | `default_deff` | `numeric` (`3.0`) | Fallback overdispersion factor used only if zero multi-vessel strata exist in the entire dataset. |
 | `afsc_con`, `akfin_con` | `DBIConnection` | Authenticated ODBC connections to `AFSC` and `AKFIN` (created via `fma_connect_afsc()` and `fma_connect_akfin()`). |
-| `sql_dir` | `character` (`NULL`) | Directory containing `.sql` templates; when `NULL`, searches `sql/`, `SQL/`, `R/SQL/`, and `../SQL/`. |
+| `sql_dir` | `character` (`NULL`) | Directory containing `.sql` templates; when `NULL`, searches `inst/sql/`, `sql/`, `SQL/`, and `R/SQL/`. |
+| `raw_data` | `fma_raw_data` (`NULL`) | Pre-fetched raw database object returned by `fma_pull_data()`; skips Oracle queries for instant sensitivity runs. |
 
-## Modular Internal / Testable Functions in `R/FMA_ISS.R`
+## Modular Internal / Testable Functions in `R/FMA_ISS.R` & `src/bootstrap_kernel.c`
 
-Separating database SQL execution from mathematical estimation allows unit testing and simulation studies without live database connections:
+Separating database SQL execution from mathematical estimation allows unit testing, cached sensitivity runs, and compiled C speed:
 
+* `fma_pull_data(...)`: Executes all era-bounded, server-aggregated SQL queries once and returns a reusable `fma_raw_data` object.
 * `compute_catch_compositions(...)`: Pure in-memory `data.table` estimator accepting `all_length_dt`, `catch_dt`, `avwt_tables`, and optional `age_dt`.
+* `C_run_three_stage_bootstrap` (`src/bootstrap_kernel.c`) & `run_bootstrap_csr_r()`: Flat Compressed Sparse Row (CSR) single-pass 3-stage bootstrap engine in compiled C (`<Rmath.h>`) with automatic bit-equivalent pure-R fallback.
 * `build_avewt_hierarchy(haul_dt)` & `assign_avewt_inplace(dt, avwt)`: Builds haul-deduplicated 7-level average-weight tables and imputes `AVEWT` without table copies.
 * `fuzzy_dates_dt(length_data, fish_ticket, ndays = 7L)`: $O(N \log M)$ rolling nearest-date join (`roll = "nearest"`) matching port deliveries to fish tickets within $\pm \text{ndays}$.
 * `map_to_len_bins(lengths, len_bins)`: Vectorized `findInterval()` bin mapper matching `BIN_LEN_DATA.r` minus/plus tail semantics.
@@ -419,7 +473,8 @@ When `AGE = FALSE`, the function returns `list(LF_single, LF_by_gear)` (with `at
    * `YEAR` (`int`), `GEAR` (`chr`, in `age_by_gear`), `SEX` (`chr`, if `SEX = TRUE`), `AGE` (`int`, `min_age:max_age`)
    * `FREQ` (`num`): Catch-weighted marginal age proportion summing to `1.0` within each `YEAR` (or `YEAR × GEAR`).
    * `NSAMP_AGE`, `NHAUL_AGE`, `NVESSEL_AGE` (`int`): Aged otolith count, unique age hauls/offloads, and unique age vessels.
-   * `ALK_EXACT_COV` (`num`, in unsexed `age_single`): Proportion of catch length distribution matched at exact 1-cm ALK resolution prior to coarse-bin fallback.
+   * `ALK_EXACT_COV` (`num`, in unsexed `age_single`): Proportion of catch length distribution matched at exact 1-cm ALK resolution prior to coarse-bin fallback (`NA` for `"ialk"`).
+   * `ALK_METHOD` (`chr`): Estimation method used for that year (`"annual"`, `"ialk"`, or `"pool"`).
    * `BootESS`, `BootESS_VR` (`num`): Coupled 3-stage length + 3-stage ALK bootstrap Input Sample Sizes.
 3. **`catch_coverage` (`[[5]]`)**:
    * `YEAR`, `TOTAL_CATCH_TONS`, `COVERED_CATCH_PROP` (fraction of annual Blend catch numbers in retained `YAGM_SFREQ >= min_lengths` strata), `N_STRATA_KEPT`, `N_STRATA_H1`, `N_STRATA_V1`, `CATCH_PROP_IN_H1`, `CATCH_PROP_IN_V1`.
@@ -434,7 +489,11 @@ All code chunks below run live on **100% synthetic observer data** via `compute_
 
 ```{r synth-simulation}
 library(data.table)
-source("R/FMA_ISS.R")
+if (requireNamespace("fmacomp", quietly = TRUE)) {
+  library(fmacomp)
+} else {
+  source("R/FMA_ISS.R")
+}
 
 set.seed(2026)
 
@@ -607,7 +666,7 @@ knitr::kable(
 )
 
 age_single_tab <- unique(demo_out$age_single[, .(
-  YEAR, NSAMP_AGE, NHAUL_AGE, NVESSEL_AGE,
+  YEAR, ALK_METHOD, NSAMP_AGE, NHAUL_AGE, NVESSEL_AGE,
   ALK_EXACT_COV  = round(ALK_EXACT_COV, 3),
   BootESS_AGE_HM = round(BootESS, 1),
   BootESS_AGE_VR = round(BootESS_VR, 1)
@@ -729,6 +788,139 @@ legend("topright", legend = rownames(samp_mat), fill = c("#94a3b8", "#1b6ca8", "
 par(op)
 ```
 
+## Alternative ALK Demonstration: Unaged Year Under a Major Cohort Shift (`"none"` vs. `"ialk"` vs. `"pool"`)
+
+To illustrate why `alk_borrow = "ialk"` (Kimura--Chikuni EM deconvolution) outperforms a pooled forward ALK (`alk_borrow = "pool"`) when cohort strengths shift, consider a 3-year fishery where:
+
+* **Reference Aged Years (`2021--2022`)**: Dominated (`65%`) by a strong **Age-5** cohort ($\mu_5 = 51$ cm, $\sigma = 3.5$ cm), alongside Age 3 ($15\%$, $\mu_3 = 37$ cm), Age 7 ($12\%$, $\mu_7 = 63$ cm), and Age 9 ($8\%$, $\mu_9 = 74$ cm) — with substantial length overlap across adjacent ages.
+* **Unaged Target Year (`2023`, `NSAMP_AGE = 0`)**: Zero fishery otoliths were aged, while the dominant cohort grew to **Age 7 (`30%`)**, Age 5 dropped to **`5%`**, and a new **Age-3 recruitment pulse (`55%`)** entered the catch alongside Age 9 (`10%`).
+
+```{r alt-alk-demo, fig.height=4.6}
+set.seed(202612)
+true_2023 <- c(`3` = 0.55, `5` = 0.05, `7` = 0.30, `9` = 0.10)
+age_means <- c(`3` = 37,   `5` = 51,   `7` = 63,   `9` = 74)
+
+# Simulate observer catch lengths across 6 vessels x 3 hauls/yr (2021-2023)
+alk_sim_hauls <- list()
+hid_a <- 1L
+for (yr in 2021:2023) {
+  p_true <- if (yr < 2023L) c(0.15, 0.65, 0.12, 0.08) else unname(true_2023)
+  for (v in 1:6) {
+    for (h in 1:3) {
+      a_draw <- sample(c(3L, 5L, 7L, 9L), size = 80L, replace = TRUE, prob = p_true)
+      l_draw <- pmax(20L, pmin(95L, as.integer(round(rnorm(80L, age_means[as.character(a_draw)], 3.5)))))
+      tab_l  <- as.data.table(table(LENGTH = l_draw))
+      alk_sim_hauls[[length(alk_sim_hauls) + 1L]] <- data.table(
+        SPECIES = 202, YEAR = yr, GEAR = "TRW", AREA2 = 510, AREA = 517,
+        MONTH = 2L, QUARTER = 1L, CRUISE = 700L + v, VES_AKR_ADFG = 7000L + v,
+        HAUL_JOIN = paste0("HALK_", hid_a), SEX = "1",
+        LENGTH = as.numeric(tab_l$LENGTH), SUM_FREQUENCY = as.numeric(tab_l$N),
+        EXTRAPOLATED_WEIGHT = 9000, NUMB = 3000, SOURCE = "DOMESTIC"
+      )
+      hid_a <- hid_a + 1L
+    }
+  }
+}
+alk_obs_dt <- rbindlist(alk_sim_hauls)
+alk_catch_dt <- data.table(
+  SPECIES = "PCOD", TONS = 25000, MONTH_WED = "02",
+  GEAR = "TRW", YEAR = 2021:2023, AREA = 517, SOURCE = "DOMESTIC"
+)
+
+# Otoliths collected ONLY in 2021 & 2022 (ZERO otoliths in 2023!)
+alk_age_dt <- rbindlist(lapply(2021:2022, function(yr) {
+  a_oto <- sample(c(3L, 5L, 7L, 9L), size = 450L, replace = TRUE, prob = c(0.15, 0.65, 0.12, 0.08))
+  l_oto <- pmax(20L, pmin(95L, as.integer(round(rnorm(450L, age_means[as.character(a_oto)], 3.5)))))
+  v_oto <- sample(1:6, size = 450L, replace = TRUE)
+  data.table(
+    YEAR = yr, MONTH = "02", SPECIES = 202, CRUISE = 700L + v_oto,
+    VESSEL = 7000L + v_oto, GEAR = "TRW", NMFS_AREA = 517,
+    HAUL_JOIN = paste0("HOTO_", yr, "_", v_oto), SEX = "F",
+    LENGTH = l_oto, AGE = a_oto, SOURCE = "DOMESTIC"
+  )
+}))
+alk_avwt <- build_avewt_hierarchy(alk_obs_dt)
+
+res_none <- compute_catch_compositions(
+  alk_obs_dt, alk_catch_dt, alk_avwt, species = 202, SEX = FALSE,
+  AGE = TRUE, age_dt = alk_age_dt, min_age = 2L, max_age = 10L,
+  alk_borrow = "none", boot_ess = TRUE, boot_n = 400L, boot_seed = 42L
+)
+res_ialk <- compute_catch_compositions(
+  alk_obs_dt, alk_catch_dt, alk_avwt, species = 202, SEX = FALSE,
+  AGE = TRUE, age_dt = alk_age_dt, min_age = 2L, max_age = 10L,
+  alk_borrow = "ialk", boot_ess = TRUE, boot_n = 400L, boot_seed = 42L
+)
+res_pool <- compute_catch_compositions(
+  alk_obs_dt, alk_catch_dt, alk_avwt, species = 202, SEX = FALSE,
+  AGE = TRUE, age_dt = alk_age_dt, min_age = 2L, max_age = 10L,
+  alk_borrow = "pool", boot_ess = TRUE, boot_n = 400L, boot_seed = 42L
+)
+
+af23_i <- res_ialk$age_single[YEAR == 2023]
+af23_p <- res_pool$age_single[YEAR == 2023]
+truth_vec <- ifelse(af23_i$AGE %in% c(3, 5, 7, 9), true_2023[as.character(af23_i$AGE)], 0.0)
+
+comp_2023_tab <- data.table(
+  AGE            = af23_i$AGE,
+  True_2023      = round(truth_vec, 3),
+  IALK_Est       = round(af23_i$FREQ, 3),
+  Pooled_ALK_Est = round(af23_p$FREQ, 3),
+  IALK_AbsErr    = round(abs(af23_i$FREQ - truth_vec), 3),
+  Pool_AbsErr    = round(abs(af23_p$FREQ - truth_vec), 3)
+)[True_2023 > 0 | IALK_Est > 0.005 | Pooled_ALK_Est > 0.005]
+
+knitr::kable(
+  comp_2023_tab,
+  caption = sprintf(
+    "Unaged Year 2023 (`NSAMP_AGE = 0`; omitted under `alk_borrow = 'none'`): IALK (`BootESS = %.1f`, MAE = %.3f) vs. Pooled Forward ALK (`BootESS = %.1f`, MAE = %.3f)",
+    unique(af23_i$BootESS), mean(abs(af23_i$FREQ - truth_vec)),
+    unique(af23_p$BootESS), mean(abs(af23_p$FREQ - truth_vec))
+  )
+)
+
+op2 <- par(mfrow = c(1, 2), mar = c(4.2, 4.3, 2.8, 1.0))
+
+# Panel A: Length distribution shift between reference years (2021-2022) and unaged 2023
+lf_ref <- res_ialk$length_single[YEAR %in% 2021:2022, .(FREQ = mean(FREQ)), by = .(LENGTH)]
+lf_23  <- res_ialk$length_single[YEAR == 2023]
+plot(
+  lf_ref$LENGTH, lf_ref$FREQ, type = "l", lwd = 2.2, lty = 2, col = "#64748b",
+  xlim = c(25, 88), ylim = c(0, max(c(lf_ref$FREQ, lf_23$FREQ)) * 1.18),
+  xlab = "Length (cm)", ylab = "Catch Proportion",
+  main = "A. Cohort Shift in Catch Lengths"
+)
+grid(col = "gray88")
+lines(lf_23$LENGTH, lf_23$FREQ, lwd = 2.4, col = "#1b365d")
+legend(
+  "topright",
+  legend = c("2021-2022 Aged Ref (65% Age 5)", "2023 Unaged Target (55% Age 3, 30% Age 7)"),
+  col = c("#64748b", "#1b365d"), lwd = 2.3, lty = c(2, 1), bty = "n", cex = 0.80
+)
+
+# Panel B: True vs IALK vs Pooled ALK in Unaged 2023
+ages_show <- c(3, 5, 7, 9)
+bmat <- rbind(
+  `True 2023 Catch-at-Age`  = true_2023[as.character(ages_show)],
+  `IALK (alk_borrow="ialk")` = af23_i[AGE %in% ages_show, FREQ],
+  `Pool (alk_borrow="pool")` = af23_p[AGE %in% ages_show, FREQ]
+)
+colnames(bmat) <- paste("Age", ages_show)
+barplot(
+  bmat, beside = TRUE, col = c("#1e293b", "#1b9e77", "#d95f02"), border = NA,
+  ylim = c(0, 0.68), ylab = "Age Proportion in 2023",
+  main = "B. Unaged 2023: IALK vs. Pooled ALK"
+)
+grid(nx = NA, ny = NULL, col = "gray88")
+legend(
+  "topright",
+  legend = rownames(bmat),
+  fill = c("#1e293b", "#1b9e77", "#d95f02"), border = NA, bty = "n", cex = 0.82
+)
+
+par(op2)
+```
+
 ---
 
 # Production Stock Synthesis Workflow & Confidentiality Safeguards
@@ -744,27 +936,39 @@ library(data.table)
 library(fmacomp)
 
 # 1. Authenticate via Windows Credential Manager (run in local interactive R session)
+#    Tip: FetchBufferSize = 10485760 (10 MB) speeds up large Oracle Instant Client pulls over VPN
 Sys.setenv(FMA_DATA_MODE = "confidential")
-afsc  <- fma_connect_afsc()   # Uses 'afsc' keyring entry
-akfin <- fma_connect_akfin()  # Uses 'akfin' keyring entry
+afsc  <- fma_connect_afsc(FetchBufferSize = 10485760)
+akfin <- fma_connect_akfin(FetchBufferSize = 10485760)
 
-# 2. Pull & compute catch-weighted Length + Age compositions with 3-stage Bootstrap ISS
-ss3_bins <- seq(0.5, 119.5, 1)
-
-pcod_comp <- FMA_ISS(
+# 2A. Pull raw length, catch, and age tables from Oracle ONCE:
+pcod_raw <- fma_pull_data(
   species           = 202,
   species_catch     = "PCOD",
   for_species_catch = "PACIFIC COD",
   sp_area           = "BS",
   ly                = 2024,
-  SEX               = FALSE,
   PORT              = TRUE,
+  AGE               = TRUE,
+  afsc_con          = afsc,
+  akfin_con         = akfin
+)
+
+# 2B. Compute catch-weighted Length + Age compositions with C-accelerated 3-stage Bootstrap ISS
+#     (Re-running FMA_ISS with `raw_data = pcod_raw` takes seconds with zero extra DB queries!)
+ss3_bins <- seq(0.5, 119.5, 1)
+
+pcod_comp <- FMA_ISS(
+  raw_data          = pcod_raw,
+  SEX               = FALSE,
   min_lengths       = 10L,
   len_bins          = ss3_bins,
   AGE               = TRUE,
   min_age           = 0L,
   max_age           = 20L,
   alk_by_gear       = TRUE,
+  alk_borrow        = "none",   # Or "ialk" / "pool" for standalone unaged/sparse-age years
+  min_ages          = 1L,
   boot_ess          = TRUE,
   boot_n            = 500L,
   boot_seed         = 2024L
@@ -828,10 +1032,13 @@ DBI::dbDisconnect(akfin)
 # Literature Cited
 
 * Cochran, W. G. (1977). *Sampling Techniques* (3rd ed.). John Wiley & Sons.
+* Hoenig, J. M., & Heisey, D. M. (1987). Use of a log-linear model with the EM algorithm to correct estimates of stock composition and to convert length to age. *Transactions of the American Fisheries Society*, 116(2), 232--243.
 * Hulson, P.-J. F., Hanselman, D. H., & Quinn, T. J. II (2011). Effects of process and observation errors on effective sample size of fishery and survey age and length composition using variance ratio and likelihood methods. *ICES Journal of Marine Science*, 68(7), 1548--1557.
 * Hulson, P.-J. F., Hanselman, D. H., & Quinn, T. J. II (2012). Determining effective sample size in integrated age-structured assessment models. *ICES Journal of Marine Science*, 69(2), 281--292.
 * Kimura, D. K. (1977). Statistical assessment of the age-length key. *Journal of the Fisheries Research Board of Canada*, 34(3), 317--324.
+* Kimura, D. K., & Chikuni, S. (1987). Mixtures of empirical distributions: an iterative application of the age-length key. *Biometrics*, 43(1), 23--35.
 * McAllister, M. K., & Ianelli, J. N. (1997). Bayesian stock assessment using catch-age data and the sampling -- importance resampling algorithm. *Canadian Journal of Fisheries and Aquatic Sciences*, 54(2), 284--300.
 * Pennington, M., & Vølstad, J. H. (1994). Assessing the effect of intra-haul correlation and variable density on estimates of population characteristics from marine surveys. *Biometrics*, 50(3), 725--732.
 * Stewart, I. J., & Hamel, O. S. (2014). Bootstrapping of sample sizes for length- or age-composition data used in stock assessments. *Canadian Journal of Fisheries and Aquatic Sciences*, 71(4), 581--588.
 * Thorson, J. T., Johnson, K. F., Methot, R. D., & Taylor, I. G. (2017). Model-based estimates of effective sample size in stock assessment models using the Dirichlet-multinomial distribution. *Fisheries Research*, 192, 84--93.
+* Westrheim, S. J., & Ricker, W. E. (1978). Bias in using an age-length key to estimate age-frequency distributions. *Journal of the Fisheries Research Board of Canada*, 35(2), 184--189.

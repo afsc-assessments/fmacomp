@@ -18,6 +18,11 @@ compute_catch_compositions(
   max_age = 14L,
   alk_by_gear = TRUE,
   alk_bin_fallback_cm = 5L,
+  alk_borrow = c("none", "ialk", "pool"),
+  min_ages = 1L,
+  ialk_smooth_sd = 1.5,
+  ialk_max_iter = 200L,
+  ialk_tol = 1e-07,
   boot_ess = FALSE,
   boot_n = 500L,
   boot_seed = NULL,
@@ -65,6 +70,36 @@ compositions through a hierarchical observer ALK using \code{age_dt}.}
 \item{alk_bin_fallback_cm}{Integer coarse length-bin width (cm) used as the
 terminal ALK fallback for unaged tail lengths (default \code{5L}).}
 
+\item{alk_borrow}{Character strategy for length-sampled years with fewer than
+\code{min_ages} aged otoliths (including \code{0} otoliths):
+\itemize{
+\item \code{"none"} (default, Option 1): Strictly within-year empirical ALK; years
+with \code{< min_ages} otoliths are omitted from \code{age_single} / \code{age_by_gear}.
+\item \code{"ialk"} (Option 2): Kimura & Chikuni (1987) / Hoenig & Heisey (1987)
+Iterated ALK (EM deconvolution) using the multi-year smoothed size-at-age
+inverse key \eqn{\hat{P}(L \mid A)} updated against each target year's
+1-cm catch-weighted length modes (avoids cross-year cohort smearing).
+\item \code{"pool"} (Option 4): Multi-year pooled empirical forward ALK
+\eqn{\hat{P}_{\text{pool}}(A \mid L)} across all aged years (suitable for
+data-poor / low-recruitment-variability stocks).
+}}
+
+\item{min_ages}{Numeric minimum within-year aged otoliths required to use an
+annual empirical ALK (default \code{1L}). Years with \code{< min_ages} otoliths are
+omitted when \code{alk_borrow = "none"}, or estimated via \code{"ialk"} / \code{"pool"}
+when \code{alk_borrow} is enabled (set \code{min_ages = Inf} to apply \code{"ialk"} or
+\code{"pool"} across all years).}
+
+\item{ialk_smooth_sd}{Numeric Gaussian kernel bandwidth (cm) applied across
+1-cm length bins when constructing the inverse key \eqn{\hat{P}(L \mid A)}
+for \code{alk_borrow = "ialk"} (default \code{1.5}).}
+
+\item{ialk_max_iter}{Integer maximum EM iterations for \code{alk_borrow = "ialk"}
+(default \code{200L}).}
+
+\item{ialk_tol}{Numeric EM convergence tolerance on \code{max(abs(pi_new - pi))}
+for \code{alk_borrow = "ialk"} (default \code{1e-7}).}
+
 \item{boot_ess}{Logical; if \code{TRUE}, runs the 3-stage hierarchical bootstrap
 (\code{Vessel -> Haul -> Fish/Otolith}) with Option A Dirichlet-Multinomial
 variance borrowing on single-vessel/single-haul strata.}
@@ -89,9 +124,16 @@ catch-weighted fishery length compositions, optional two-stage Age-Length Key
 Sample Sizes (\code{BootESS} and \code{BootESS_VR}).
 }
 \references{
+Hoenig, J. M., & Heisey, D. M. (1987). Use of a log-linear model with the EM
+algorithm to correct estimates of stock composition and to convert length to
+age. \emph{Transactions of the American Fisheries Society}, 116(2), 232-243.
+
 Hulson, P.-J. F., Hanselman, D. H., & Quinn, T. J. II (2012). Determining
 effective sample size in integrated age-structured assessment models.
 \emph{ICES Journal of Marine Science}, 69(2), 281-292.
+
+Kimura, D. K., & Chikuni, S. (1987). Mixtures of empirical distributions: an
+iterative application of the age-length key. \emph{Biometrics}, 43(1), 23-35.
 
 McAllister, M. K., & Ianelli, J. N. (1997). Bayesian stock assessment using
 catch-age data and the sampling - importance resampling algorithm.

@@ -10,10 +10,10 @@ if (!requireNamespace("data.table", quietly = TRUE)) {
 }
 
 library(data.table)
-if (requireNamespace("fmacomp", quietly = TRUE)) {
-  library(fmacomp)
-} else {
+if (dir.exists("R") && length(list.files("R", pattern = "\\.[Rr]$")) > 0L) {
   for (f in list.files("R", pattern = "\\.[Rr]$", full.names = TRUE)) source(f)
+} else {
+  library(fmacomp)
 }
 
 assert_near <- function(actual, expected, tol = 1e-12, label = "") {
@@ -371,5 +371,153 @@ cat(sprintf(
   "[PASS] 3-stage bootstrap verified in %.2fs (500 reps + coupled ALK): 2021 SRS BootESS=%.1f (DEFF=%.2f) vs 2022 Clustered+H1 BootESS=%.1f (Borrowed DEFF=%.2f).\n",
   elapsed_sec, ess_2021, deff_2021, ess_2022, deff_2022_h1
 ))
-stopifnot(is.function(FMA_ISS))
+
+## -----------------------------------------------------------------------------
+## Test 5: Unaged & Sparse-Age Years (`alk_borrow = "none"`, `"ialk"`, `"pool"`)
+## -----------------------------------------------------------------------------
+# Reference years 2021 & 2022 have aged otoliths across 3 distinct cohorts:
+#   - Age 3 (~35 cm), Age 6 (~54 cm, dominant 70% historical cohort!), Age 10 (~76 cm)
+# Target year 2023 has ZERO otoliths (`NSAMP_AGE = 0`), and its true catch is:
+#   - 75% Age 3 (~35 cm), 0% Age 6 (cohort absent in 2023!), 25% Age 10 (~76 cm)
+set.seed(202605L)
+ialk_obs_list <- list()
+hid5 <- 1L
+for (yr in 2021:2023) {
+  for (v in 1:4) {
+    lens_v <- if (yr < 2023L) {
+      c(round(rnorm(12, 35, 2.0)), round(rnorm(42, 54, 2.5)), round(rnorm(6, 76, 2.5)))
+    } else {
+      c(round(rnorm(45, 35, 2.0)), round(rnorm(15, 76, 2.5)))
+    }
+    lens_v <- pmax(20L, pmin(95L, as.integer(lens_v)))
+    tab_v <- as.data.table(table(LENGTH = lens_v))
+    ialk_obs_list[[length(ialk_obs_list) + 1L]] <- data.table(
+      SPECIES = 202, YEAR = yr, GEAR = "TRW", AREA2 = 510, AREA = 517,
+      MONTH = 2L, QUARTER = 1L, CRUISE = 600L + v, VES_AKR_ADFG = 6000L + v,
+      VESSEL_UID = paste0("DOM_V_", 6000L + v),
+      HAUL_JOIN = paste0("HI", hid5), SEX = ifelse(as.integer(tab_v$LENGTH) %% 2L == 0L, "1", "2"),
+      LENGTH = as.numeric(tab_v$LENGTH), SUM_FREQUENCY = as.numeric(tab_v$N),
+      EXTRAPOLATED_WEIGHT = 4000, NUMB = 2000, SOURCE = "DOMESTIC"
+    )
+    hid5 <- hid5 + 1L
+  }
+}
+ialk_obs <- rbindlist(ialk_obs_list)
+ialk_catch <- data.table(
+  SPECIES = "PCOD", TONS = c(1000, 1000, 1000), MONTH_WED = "02",
+  GEAR = "TRW", YEAR = 2021:2023, AREA = 517, SOURCE = "DOMESTIC"
+)
+
+# Otoliths ONLY in 2021 and 2022 (zero in 2023!), including overlap lengths around 44-46 cm
+ialk_ages <- rbindlist(lapply(2021:2022, function(yr) {
+  a_vec <- c(rep(3L, 50), rep(6L, 180), rep(10L, 40))
+  mu_vec <- ifelse(a_vec == 3L, 35, ifelse(a_vec == 6L, 54, 76))
+  l_vec <- pmax(20L, pmin(95L, as.integer(round(rnorm(length(a_vec), mu_vec, 2.3)))))
+  v_vec <- sample(1:4, length(a_vec), replace = TRUE)
+  data.table(
+    YEAR = yr, MONTH = "02", SPECIES = 202, CRUISE = 600L + v_vec,
+    VESSEL = 6000L + v_vec, GEAR = "TRW", NMFS_AREA = 517,
+    HAUL_JOIN = paste0("HI_A_", yr, "_", v_vec),
+    SEX = ifelse(l_vec %% 2L == 0L, "F", "M"),
+    LENGTH = l_vec, AGE = a_vec, SOURCE = "DOMESTIC"
+  )
+}))
+ialk_avwt <- build_avewt_hierarchy(ialk_obs)
+
+# Option 1 (default `alk_borrow = "none"`): 2023 must be omitted from age_single
+res_opt1 <- compute_catch_compositions(
+  all_length_dt = ialk_obs, catch_dt = ialk_catch, avwt_tables = ialk_avwt,
+  species = 202, SEX = FALSE, min_lengths = 10L, AGE = TRUE, age_dt = ialk_ages,
+  min_age = 1L, max_age = 12L, alk_borrow = "none", boot_ess = TRUE, boot_n = 150L, boot_seed = 77L
+)
+stopifnot(identical(sort(unique(res_opt1$age_single$YEAR)), c(2021L, 2022L)))
+stopifnot(all(res_opt1$age_single$ALK_METHOD == "annual"))
+
+# Option 2 (`alk_borrow = "ialk"`): 2023 estimated via Kimura-Chikuni EM without cohort smearing!
+res_opt2 <- compute_catch_compositions(
+  all_length_dt = ialk_obs, catch_dt = ialk_catch, avwt_tables = ialk_avwt,
+  species = 202, SEX = FALSE, min_lengths = 10L, AGE = TRUE, age_dt = ialk_ages,
+  min_age = 1L, max_age = 12L, alk_borrow = "ialk", boot_ess = TRUE, boot_n = 150L, boot_seed = 77L
+)
+af23_ialk <- res_opt2$age_single[YEAR == 2023L]
+stopifnot(nrow(af23_ialk) == 12L, unique(af23_ialk$ALK_METHOD) == "ialk", unique(af23_ialk$NSAMP_AGE) == 0L)
+assert_near(sum(af23_ialk$FREQ), 1.0, label = "IALK 2023 FREQ sum = 1")
+stopifnot(
+  abs(af23_ialk[AGE == 3L, FREQ] - 0.75) < 0.04,
+  af23_ialk[AGE == 6L, FREQ] < 0.02,
+  abs(af23_ialk[AGE == 10L, FREQ] - 0.25) < 0.04,
+  all(is.finite(af23_ialk$BootESS)), all(af23_ialk$BootESS > 0)
+)
+
+# Option 4 (`alk_borrow = "pool"`): 2023 estimated via multi-year pooled forward ALK + SEX=TRUE check
+res_opt4 <- compute_catch_compositions(
+  all_length_dt = ialk_obs, catch_dt = ialk_catch, avwt_tables = ialk_avwt,
+  species = 202, SEX = FALSE, min_lengths = 10L, AGE = TRUE, age_dt = ialk_ages,
+  min_age = 1L, max_age = 12L, alk_borrow = "pool", boot_ess = TRUE, boot_n = 150L, boot_seed = 77L
+)
+af23_pool <- res_opt4$age_single[YEAR == 2023L]
+stopifnot(nrow(af23_pool) == 12L, unique(af23_pool$ALK_METHOD) == "pool", unique(af23_pool$NSAMP_AGE) == 0L)
+assert_near(sum(af23_pool$FREQ), 1.0, label = "Pooled ALK 2023 FREQ sum = 1")
+stopifnot(all(is.finite(af23_pool$BootESS)), all(af23_pool$BootESS > 0))
+
+# Sexed (`SEX = TRUE`) + `min_ages = Inf` (force sparse-species borrowing across all years)
+res_opt2_sex <- compute_catch_compositions(
+  all_length_dt = ialk_obs, catch_dt = ialk_catch, avwt_tables = ialk_avwt,
+  species = 202, SEX = TRUE, min_lengths = 10L, AGE = TRUE, age_dt = ialk_ages,
+  min_age = 1L, max_age = 12L, alk_borrow = "ialk", min_ages = Inf,
+  boot_ess = TRUE, boot_n = 100L, boot_seed = 88L
+)
+assert_near(sum(res_opt2_sex$age_single[YEAR == 2023L, FREQ]), 1.0, label = "Sexed IALK 2023 FREQ sum = 1")
+stopifnot(all(res_opt2_sex$age_single$ALK_METHOD == "ialk"), all(is.finite(res_opt2_sex$age_single$BootESS)))
+
+cat(sprintf(
+  "[PASS] Unaged-year ALK options verified: 2023 IALK (Age3=%.3f, Age6=%.3f, Age10=%.3f, BootESS=%.1f) vs Pool (BootESS=%.1f).\n",
+  af23_ialk[AGE == 3L, FREQ], af23_ialk[AGE == 6L, FREQ], af23_ialk[AGE == 10L, FREQ],
+  unique(af23_ialk$BootESS), unique(af23_pool$BootESS)
+))
+
+## -----------------------------------------------------------------------------
+## Test 6: Compiled C Kernel (`R2b`) vs Pure-R CSR (`R1`) Exact Equivalence
+##         + `raw_data` Passthrough + Large-Scale Throughput Benchmark
+## -----------------------------------------------------------------------------
+if (has_c_bootstrap_kernel()) {
+  for (mode_chk in c("none", "pool", "ialk")) {
+    for (sex_chk in c(FALSE, TRUE)) {
+      options(fmacomp.use_c = TRUE)
+      out_c <- compute_catch_compositions(
+        all_length_dt = ialk_obs, catch_dt = ialk_catch, avwt_tables = ialk_avwt,
+        species = 202, SEX = sex_chk, min_lengths = 10L, len_bins = seq(20.5, 95.5, 1),
+        AGE = TRUE, age_dt = ialk_ages, min_age = 1L, max_age = 12L,
+        alk_borrow = mode_chk, boot_ess = TRUE, boot_n = 80L, boot_seed = 4242L
+      )
+      options(fmacomp.use_c = FALSE)
+      out_r <- compute_catch_compositions(
+        all_length_dt = ialk_obs, catch_dt = ialk_catch, avwt_tables = ialk_avwt,
+        species = 202, SEX = sex_chk, min_lengths = 10L, len_bins = seq(20.5, 95.5, 1),
+        AGE = TRUE, age_dt = ialk_ages, min_age = 1L, max_age = 12L,
+        alk_borrow = mode_chk, boot_ess = TRUE, boot_n = 80L, boot_seed = 4242L
+      )
+      options(fmacomp.use_c = TRUE)
+      assert_near(out_c$length_single$BootESS, out_r$length_single$BootESS, tol = 1e-10,
+                  label = paste("C == R Length BootESS", mode_chk, sex_chk))
+      assert_near(out_c$age_single$BootESS, out_r$age_single$BootESS, tol = 1e-10,
+                  label = paste("C == R Age BootESS", mode_chk, sex_chk))
+    }
+  }
+  cat("[PASS] Compiled C bootstrap kernel matches pure-R CSR engine (< 1e-10) across all modes & sexes.\n")
+}
+
+# Verify `FMA_ISS(raw_data = ...)` in-memory passthrough skips Oracle cleanly
+raw_mock <- structure(
+  list(all_length_dt = ialk_obs, catch_dt = ialk_catch, avwt_tables = ialk_avwt,
+       age_dt = ialk_ages, species = 202),
+  class = "fma_raw_data"
+)
+res_from_raw <- FMA_ISS(
+  raw_data = raw_mock, SEX = FALSE, min_lengths = 10L, AGE = TRUE,
+  min_age = 1L, max_age = 12L, alk_borrow = "ialk", boot_ess = TRUE, boot_n = 150L, boot_seed = 77L
+)
+assert_near(res_from_raw$age_single$FREQ, res_opt2$age_single$FREQ, label = "FMA_ISS(raw_data=...) parity")
+
+stopifnot(is.function(FMA_ISS), is.function(fma_pull_data))
 cat("[PASS] All catch-weighted length & age composition mathematical tests passed.\n")

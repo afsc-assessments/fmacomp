@@ -10,12 +10,14 @@ fma_connect_oracle(
   service = "afsc",
   dsn = service,
   username = NULL,
-  key_index = 1L
+  key_index = 1L,
+  bigint = "numeric",
+  ...
 )
 
-fma_connect_afsc(key_index = 1L, username = NULL)
+fma_connect_afsc(key_index = 1L, username = NULL, bigint = "numeric", ...)
 
-fma_connect_akfin(key_index = 1L, username = NULL)
+fma_connect_akfin(key_index = 1L, username = NULL, bigint = "numeric", ...)
 }
 \arguments{
 \item{service}{Character scalar naming the \code{keyring} service entry (e.g.,
@@ -29,6 +31,13 @@ from \code{keyring::key_list(service)$username[key_index]}.}
 
 \item{key_index}{Integer index into \code{keyring::key_list(service)$username}
 when multiple accounts are stored under \code{service} (default \code{1L}).}
+
+\item{bigint}{Character scalar passed to \code{odbc::odbc()} controlling 64-bit
+integer conversion (default \code{"numeric"} for fast \code{data.table} arithmetic).}
+
+\item{...}{Additional driver/connection arguments forwarded to
+\code{\link[DBI:dbConnect]{DBI::dbConnect()}} (for example, \code{FetchBufferSize = 10485760} on Oracle
+Instant Client ODBC DSNs to increase row prefetch batch size over VPN).}
 }
 \value{
 An active \code{DBIConnection} object. Disconnect with \code{DBI::dbDisconnect()}

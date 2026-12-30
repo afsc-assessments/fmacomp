@@ -115,7 +115,7 @@ draw_pipeline_schema <- function() {
     gp = gpar(col = "#FFFFFF", fontsize = 13.2, fontface = "bold", fontfamily = "sans")
   )
   grid.text(
-    "Two-Stage Catch-Length Expansion  |  Hierarchical 1-cm Age-Length Key (ALK) Projection  |  Coupled 3-Stage Resampling & Option A Variance Borrowing",
+    "Two-Stage Catch-Length Expansion  |  Annual, Kimura–Chikuni IALK & Pooled 1-cm ALKs  |  Compiled C CSR 3-Stage Resampling & Option A Borrowing",
     x = unit(50, "native"), y = unit(94.75, "native"),
     gp = gpar(col = "#CBD5E1", fontsize = 9.3, fontfamily = "sans")
   )
@@ -187,17 +187,17 @@ draw_pipeline_schema <- function() {
 
   draw_arrow(16.5, 76.5, 16.5, 72.8, col = "#1D4ED8", label = "Lengths f_{h,l}", lx = 11.5, ly = 74.6)
 
-  # Card 2C (Right): Stage 2 Hierarchical Empirical ALK
+  # Card 2C (Right): Stage 2 Annual / IALK / Pooled ALK
   draw_card(67.8, 55.2, 98.2, 72.8, fill = "#F5F3FF", border = "#DDD6FE", accent = "#6D28D9",
-            title = "2C. Stage 2: Hierarchical Empirical ALK", title_col = "#5B21B6")
-  draw_line(expression(paste("Conditional Age Prob:   ", hat(P)[D](A == a) == frac(m[D*","*a], sum(m[D*","*a*"'"])))),
-            83.0, 68.3, size = 8.4, col = "#5B21B6", parse_expr = TRUE, center = TRUE)
-  draw_line("Fallback Hierarchy for Unaged Catch Lengths:", 68.9, 65.3, size = 8.0, face = "bold")
-  draw_line("  1. Exact 1-cm: (YEAR, [GEAR,] [SEX,] LENGTH)", 68.9, 63.3, size = 7.8, col = "#334155")
-  draw_line("  2. Gear-Pooled 1-cm: (YEAR, [SEX,] LENGTH)", 68.9, 61.4, size = 7.8, col = "#334155")
-  draw_line("  3. Sex-Pooled 1-cm: (YEAR, LENGTH)  [also used for Sex='3']", 68.9, 59.5, size = 7.8, col = "#334155")
-  draw_line("  4. Coarse Window: (YEAR, floor(L / 5cm) * 5cm)", 68.9, 57.6, size = 7.8, col = "#334155")
-  draw_line("Diagnostic: ALK_EXACT_COV = share matched at exact 1-cm", 68.9, 55.9, size = 7.5, col = "#5B21B6", face = "italic")
+            title = "2C. Stage 2: Annual, IALK & Pooled ALK", title_col = "#5B21B6")
+  draw_line(expression(paste("Annual (N >= min_ages):   ", hat(P)[D](A == a) == frac(m[D*","*a], sum(m[D*","*a*"'"])))),
+            83.0, 68.4, size = 8.2, col = "#5B21B6", parse_expr = TRUE, center = TRUE)
+  draw_line("  • Hierarchy: (Y, [G,] [SEX,] L) -> (Y, L) -> (Y, 5-cm L_COARSE)", 68.9, 65.7, size = 7.7, col = "#334155")
+  draw_line("Unaged / Sparse Years (N < min_ages, alk_borrow):", 68.9, 63.4, size = 7.9, face = "bold", col = "#5B21B6")
+  draw_line("  1. 'none' (Default): Omit year (SS3 fits length_single directly)", 68.9, 61.4, size = 7.6, col = "#334155")
+  draw_line("  2. 'ialk': Kimura–Chikuni EM on smoothed inverse G = P_hat(L | A)", 68.9, 59.5, size = 7.6, col = "#334155")
+  draw_line("  3. 'pool': Multi-year pooled empirical forward P_hat_pool(A | L)", 68.9, 57.6, size = 7.6, col = "#334155")
+  draw_line("Diagnostics: ALK_METHOD ('annual'|'ialk'|'pool') & ALK_EXACT_COV", 68.9, 55.9, size = 7.4, col = "#5B21B6", face = "italic")
 
   draw_arrow(83.0, 76.5, 83.0, 72.8, col = "#6D28D9", label = "Otoliths (L, a*)", lx = 88.2, ly = 74.6)
 
@@ -226,9 +226,9 @@ draw_pipeline_schema <- function() {
     gp = gpar(fill = "#B45309", col = NA)
   )
   grid.text(
-    "COUPLED HIERARCHICAL BOOTSTRAP LOOP:  Replicate b = 1, ..., B  (Default B = 500)",
+    "COMPILED C CSR 3-STAGE BOOTSTRAP KERNEL (src/bootstrap_kernel.c):  Replicate b = 1, ..., B  (Default B = 500)",
     x = unit(50.7, "native"), y = unit(44.4, "native"),
-    gp = gpar(col = "#FFFFFF", fontsize = 9.5, fontface = "bold", fontfamily = "sans")
+    gp = gpar(col = "#FFFFFF", fontsize = 9.2, fontface = "bold", fontfamily = "sans")
   )
 
   # Subcard 3A (Left-Left): Multi-Vessel V_s >= 2 Full 3-Stage
@@ -267,10 +267,10 @@ draw_pipeline_schema <- function() {
   draw_line(expression(widehat(bold(ALK))[y]^{(b)} ~ " & " ~ widehat(bold(ALK))[y*","*g]^{(b)} ~ "(with 5-cm fallback)"),
             83.2, 26.6, size = 8.1, col = "#5B21B6", parse_expr = TRUE, center = TRUE)
 
-  # Subcard 3D (Bottom inside Loop): Replicate BLAS Matrix Projection
-  draw_card(14.0, 18.7, 88.0, 23.4, fill = "#FEF3C7", border = "#F59E0B", accent = NULL)
-  draw_line(expression(bold("Replicate Projection (C/BLAS crossprod):   ") * hat(bold(p))[y*","*age]^{(b)} %prop% group("(", hat(bold(p))[y*","*len]^{(1*cm)(b)}, ")")^T * widehat(bold(ALK))[y]^{(b)} * "     [Propagates BOTH Length & ALK Variance]"),
-            51.0, 21.05, size = 8.7, col = "#78350F", parse_expr = TRUE, center = TRUE)
+  # Subcard 3D (Bottom inside Loop): Replicate Projection / EM Deconvolution
+  draw_card(12.0, 18.7, 90.0, 23.4, fill = "#FEF3C7", border = "#F59E0B", accent = NULL)
+  draw_line(expression(bold("Single-Pass CSR Projection / IALK EM:  ") * hat(bold(p))[y*","*age]^{(b)} %prop% group("(", hat(bold(p))[y*","*len]^{(1*cm)(b)}, ")")^T * widehat(bold(ALK))[y]^{(b)} * "  or  IALK(" * hat(bold(p))[y*","*len]^{(1*cm)(b)} * ", " * hat(bold(G))^{(b)} * ")   [Propagates Length & Otolith Variance]"),
+            51.0, 21.05, size = 8.3, col = "#78350F", parse_expr = TRUE, center = TRUE)
 
   # Arrows entering & connecting Tier 3
   draw_arrow(12.0, 55.2, 12.0, 42.5, col = "#D97706", label = "Hauls & Strata", lx = 12.0, ly = 47.4)

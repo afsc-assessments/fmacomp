@@ -43,3 +43,8 @@ WHERE
      -- insert region
     AND norpac.foreign_age.species
      -- insert species
+    AND norpac.foreign_age.year
+     -- insert max_fage_year
+    AND norpac.foreign_age.age IS NOT NULL
+    AND norpac.foreign_age.length > 0
+    AND norpac.foreign_fishing_operation.vessel_type_code IN (1,2,3,4,5,6,7,8,9,10,11,68)

@@ -19,16 +19,9 @@ SELECT
       -- insert species_catch
       AND norpac.foreign_blend.area_name 
         -- insert subarea
+      AND norpac.foreign_blend.yr
+        -- insert max_fc_year
   GROUP BY
-      norpac.foreign_blend.species_name,
-      norpac.foreign_blend.yr,
-      to_char(norpac.foreign_blend.week_date,'MM'),
-      norpac.foreign_blend.area_number,
-      CASE WHEN norpac.foreign_blend.vessel_class LIKE '%POT%' THEN 'POT' 
-      WHEN norpac.foreign_blend.vessel_class LIKE '%LONG%' THEN 'HAL'
-      ELSE 'TRW'
-      END
-ORDER BY
       norpac.foreign_blend.species_name,
       norpac.foreign_blend.yr,
       to_char(norpac.foreign_blend.week_date,'MM'),

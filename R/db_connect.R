@@ -62,6 +62,11 @@ fma_require_confidential_mode <- function() {
 #'   from `keyring::key_list(service)$username[key_index]`.
 #' @param key_index Integer index into `keyring::key_list(service)$username`
 #'   when multiple accounts are stored under `service` (default `1L`).
+#' @param bigint Character scalar passed to `odbc::odbc()` controlling 64-bit
+#'   integer conversion (default `"numeric"` for fast `data.table` arithmetic).
+#' @param ... Additional driver/connection arguments forwarded to
+#'   [DBI::dbConnect()] (for example, `FetchBufferSize = 10485760` on Oracle
+#'   Instant Client ODBC DSNs to increase row prefetch batch size over VPN).
 #'
 #' @return An active `DBIConnection` object. Disconnect with `DBI::dbDisconnect()`
 #'   when finished.
@@ -74,7 +79,8 @@ fma_require_confidential_mode <- function() {
 #' DBI::dbDisconnect(afsc)
 #' DBI::dbDisconnect(akfin)
 #' }
-fma_connect_oracle <- function(service = "afsc", dsn = service, username = NULL, key_index = 1L) {
+fma_connect_oracle <- function(service = "afsc", dsn = service, username = NULL,
+                               key_index = 1L, bigint = "numeric", ...) {
   fma_require_confidential_mode()
 
   if (!requireNamespace("keyring", quietly = TRUE)) {
@@ -99,21 +105,25 @@ fma_connect_oracle <- function(service = "afsc", dsn = service, username = NULL,
   DBI::dbConnect(
     odbc::odbc(),
     dsn,
-    UID = username,
-    PWD = keyring::key_get(service = service, username = username)
+    UID    = username,
+    PWD    = keyring::key_get(service = service, username = username),
+    bigint = bigint,
+    ...
   )
 }
 
 #' @rdname fma_connect_oracle
 #' @export
-fma_connect_afsc <- function(key_index = 1L, username = NULL) {
-  fma_connect_oracle(service = "afsc", dsn = "afsc", username = username, key_index = key_index)
+fma_connect_afsc <- function(key_index = 1L, username = NULL, bigint = "numeric", ...) {
+  fma_connect_oracle(service = "afsc", dsn = "afsc", username = username,
+                     key_index = key_index, bigint = bigint, ...)
 }
 
 #' @rdname fma_connect_oracle
 #' @export
-fma_connect_akfin <- function(key_index = 1L, username = NULL) {
-  fma_connect_oracle(service = "akfin", dsn = "akfin", username = username, key_index = key_index)
+fma_connect_akfin <- function(key_index = 1L, username = NULL, bigint = "numeric", ...) {
+  fma_connect_oracle(service = "akfin", dsn = "akfin", username = username,
+                     key_index = key_index, bigint = bigint, ...)
 }
 
 #' Resolve a Relative File Path Inside `data/synthetic/` or `data/confidential/`

@@ -318,6 +318,631 @@ lookup_stratum_deff <- function(strata_dt, deff_hier, default_deff = 3.0) {
 }
 
 #' @noRd
+normalize_alk_borrow <- function(alk_borrow) {
+  if (length(alk_borrow) > 1L) alk_borrow <- alk_borrow[[1L]]
+  val <- tolower(trimws(as.character(alk_borrow)))
+  if (val %in% c("omit", "annual", "1")) val <- "none"
+  if (val == "2") val <- "ialk"
+  if (val == "4") val <- "pool"
+  match.arg(val, c("none", "ialk", "pool"))
+}
+
+#' @noRd
+norm_alk_with_fallback <- function(cnt_mat, fb_prob_mat = NULL) {
+  rs <- rowSums(cnt_mat)
+  out <- matrix(0.0, nrow = nrow(cnt_mat), ncol = ncol(cnt_mat))
+  pos <- rs > 0
+  if (any(pos)) out[pos, ] <- cnt_mat[pos, , drop = FALSE] / rs[pos]
+  if (!is.null(fb_prob_mat) && any(!pos)) {
+    out[!pos, ] <- fb_prob_mat[!pos, , drop = FALSE]
+  }
+  out
+}
+
+#' @noRd
+norm_alk_coarse_nearest <- function(cnt_yc) {
+  rs <- rowSums(cnt_yc)
+  out <- matrix(0.0, nrow = nrow(cnt_yc), ncol = ncol(cnt_yc))
+  pos <- which(rs > 0)
+  if (length(pos) == 0L) return(out)
+  out[pos, ] <- cnt_yc[pos, , drop = FALSE] / rs[pos]
+  miss <- which(rs <= 0)
+  if (length(miss) > 0L) {
+    nearest_pos <- pos[vapply(miss, function(m) which.min(abs(pos - m)), integer(1L))]
+    out[miss, ] <- out[nearest_pos, , drop = FALSE]
+  }
+  out
+}
+
+#' Build column-normalized Gaussian length-smoothing kernel for IALK G = P(L | A)
+#' @noRd
+make_ialk_smoother <- function(max_raw_len, smooth_sd = 1.5) {
+  if (is.na(smooth_sd) || smooth_sd <= 0) {
+    S_kern <- diag(1.0, max_raw_len) + 1e-10
+  } else {
+    d_mat <- outer(seq_len(max_raw_len), seq_len(max_raw_len), "-")
+    S_kern <- exp(-0.5 * (d_mat / smooth_sd)^2) + 1e-10
+  }
+  sweep(S_kern, 2L, colSums(S_kern), "/")
+}
+
+#' Convert raw length-by-age counts into column-normalized P(L | A) with subgroup fallback
+#' @noRd
+counts_to_ialk_G <- function(cnt_mat, S_kern, fallback_G = NULL, min_col_n = 5L) {
+  col_n <- colSums(cnt_mat)
+  sm <- S_kern %*% cnt_mat
+  if (is.null(fallback_G)) {
+    G <- matrix(0.0, nrow = nrow(cnt_mat), ncol = ncol(cnt_mat))
+    act <- which(col_n > 0)
+    if (length(act) > 0L) {
+      G[, act] <- sweep(sm[, act, drop = FALSE], 2L, colSums(sm[, act, drop = FALSE]), "/")
+    }
+    return(G)
+  }
+  G <- fallback_G
+  act <- which(col_n >= min_col_n)
+  if (length(act) > 0L) {
+    G[, act] <- sweep(sm[, act, drop = FALSE], 2L, colSums(sm[, act, drop = FALSE]), "/")
+  }
+  G
+}
+
+#' Kimura & Chikuni (1987) / Hoenig & Heisey (1987) Iterated ALK EM solver
+#' @noRd
+solve_ialk_em <- function(p_len, G_mat, max_iter = 200L, tol = 1e-7) {
+  K <- ncol(G_mat)
+  out <- numeric(K)
+  tot_p <- sum(p_len)
+  if (tot_p <= 0) return(out)
+  act <- which(colSums(G_mat) > 0)
+  if (length(act) == 0L) return(out)
+  if (length(act) == 1L) {
+    out[act] <- 1.0
+    return(out)
+  }
+  pos_l <- which(p_len > 0)
+  p_pos <- p_len[pos_l] / tot_p
+  G_sub <- G_mat[pos_l, act, drop = FALSE]
+
+  n_act <- length(act)
+  pi_vec <- rep.int(1.0 / n_act, n_act)
+  for (iter in seq_len(max_iter)) {
+    denom <- as.numeric(G_sub %*% pi_vec)
+    denom[denom < 1e-30] <- 1e-30
+    pi_new <- pi_vec * as.numeric(crossprod(G_sub, p_pos / denom))
+    s_new <- sum(pi_new)
+    if (s_new <= 0) break
+    pi_new <- pi_new / s_new
+    if (max(abs(pi_new - pi_vec)) < tol) {
+      pi_vec <- pi_new
+      break
+    }
+    pi_vec <- pi_new
+  }
+  out[act] <- pi_vec
+  out
+}
+
+#' Deconvolve unsexed or sexed 1-cm length vector via IALK
+#' @noRd
+deconvolve_ialk_vec <- function(p_raw_vec, max_raw_len, use_sex, G_base, G_sex_list = NULL, max_iter = 200L, tol = 1e-7) {
+  K_ages <- ncol(G_base)
+  if (!use_sex) {
+    v <- solve_ialk_em(p_raw_vec, G_base, max_iter = max_iter, tol = tol)
+    sv <- sum(v)
+    return(if (sv > 0) v / sv else v)
+  }
+  p1 <- p_raw_vec[1:max_raw_len]
+  p2 <- p_raw_vec[(max_raw_len + 1L):(2L * max_raw_len)]
+  p3 <- p_raw_vec[(2L * max_raw_len + 1L):(3L * max_raw_len)]
+  s1 <- sum(p1); s2 <- sum(p2); s3 <- sum(p3)
+  v1 <- if (s1 > 0) s1 * solve_ialk_em(p1, G_sex_list[[1L]], max_iter = max_iter, tol = tol) else numeric(K_ages)
+  v2 <- if (s2 > 0) s2 * solve_ialk_em(p2, G_sex_list[[2L]], max_iter = max_iter, tol = tol) else numeric(K_ages)
+  v3 <- if (s3 > 0) s3 * solve_ialk_em(p3, G_base,           max_iter = max_iter, tol = tol) else numeric(K_ages)
+  va <- c(v1, v2, v3)
+  sa <- sum(va)
+  if (sa > 0) va / sa else va
+}
+
+#' Project unsexed or sexed 1-cm length vector through forward ALK matrices
+#' @noRd
+project_forward_alk_vec <- function(p_raw_vec, max_raw_len, use_sex, prob_base, prob_s1 = NULL, prob_s2 = NULL) {
+  if (!use_sex) {
+    v <- as.numeric(crossprod(p_raw_vec, prob_base))
+    sv <- sum(v)
+    return(if (sv > 0) v / sv else v)
+  }
+  v1 <- as.numeric(crossprod(p_raw_vec[1:max_raw_len], prob_s1))
+  v2 <- as.numeric(crossprod(p_raw_vec[(max_raw_len + 1L):(2L * max_raw_len)], prob_s2))
+  v3 <- as.numeric(crossprod(p_raw_vec[(2L * max_raw_len + 1L):(3L * max_raw_len)], prob_base))
+  va <- c(v1, v2, v3)
+  sa <- sum(va)
+  if (sa > 0) va / sa else va
+}
+
+#' Check / load compiled C bootstrap kernel if available
+#' @noRd
+has_c_bootstrap_kernel <- function() {
+  if (identical(getOption("fmacomp.use_c", TRUE), FALSE)) return(FALSE)
+  if ("fmacomp" %in% names(getLoadedDLLs()) &&
+      is.loaded("C_run_three_stage_bootstrap", PACKAGE = "fmacomp")) {
+    return(TRUE)
+  }
+  if (is.loaded("C_run_three_stage_bootstrap")) return(TRUE)
+
+  ext <- .Platform$dynlib.ext
+  for (cand in c(file.path("src", paste0("fmacomp", ext)),
+                 file.path("src", paste0("bootstrap_kernel", ext)),
+                 file.path("..", "src", paste0("fmacomp", ext)),
+                 file.path("..", "src", paste0("bootstrap_kernel", ext)))) {
+    if (file.exists(cand)) {
+      try(dyn.load(cand), silent = TRUE)
+      if (is.loaded("C_run_three_stage_bootstrap")) return(TRUE)
+    }
+  }
+  FALSE
+}
+
+#' Pure-R CSR single-pass fallback matching `C_run_three_stage_bootstrap` RNG & math
+#' @noRd
+run_bootstrap_csr_r <- function(c_args) {
+  B          <- c_args[[1L]]
+  n_cells    <- c_args[[2L]]
+  n_years    <- c_args[[3L]]
+  n_yg       <- c_args[[4L]]
+  n_strata   <- c_args[[5L]]
+  use_sex    <- as.logical(c_args[[6L]])
+  s_year_idx <- c_args[[7L]]  + 1L
+  s_yg_idx   <- c_args[[8L]]  + 1L
+  s_tons     <- c_args[[9L]]
+  s_tnum_obs <- c_args[[10L]]
+  s_deff     <- c_args[[11L]]
+  s_v_start  <- c_args[[12L]] + 1L
+  s_v_count  <- c_args[[13L]]
+  v_h_start  <- c_args[[14L]] + 1L
+  v_h_count  <- c_args[[15L]]
+  h_snum     <- c_args[[16L]]
+  h_stons    <- c_args[[17L]]
+  h_sfreq    <- c_args[[18L]]
+  h_ptr      <- c_args[[19L]]
+  h_cell     <- c_args[[20L]] + 1L
+  h_raw      <- c_args[[21L]] + 1L
+  h_prb      <- c_args[[22L]]
+  has_age    <- as.logical(c_args[[23L]])
+
+  boot_y  <- lapply(seq_len(n_years), function(i) matrix(0.0, nrow = n_cells, ncol = B))
+  boot_yg <- lapply(seq_len(n_yg),    function(i) matrix(0.0, nrow = n_cells, ncol = B))
+  boot_ay <- NULL
+  boot_ayg <- NULL
+
+  if (has_age) {
+    aa              <- c_args[[24L]]
+    max_raw_len     <- aa[[1L]]
+    n_raw_cells     <- aa[[2L]]
+    K_ages          <- aa[[3L]]
+    n_age_cells     <- aa[[4L]]
+    n_coarse        <- aa[[5L]]
+    l_to_coarse     <- aa[[6L]]  + 1L
+    alk_by_gear     <- as.logical(aa[[7L]])
+    alk_borrow_code <- aa[[8L]]
+    ialk_max_iter   <- aa[[9L]]
+    ialk_tol        <- aa[[10L]]
+    S_kern_boot     <- if (length(aa[[11L]]) > 0L) matrix(aa[[11L]], nrow = max_raw_len, ncol = max_raw_len) else NULL
+    n_spec_years    <- aa[[12L]]
+    spec_is_annual  <- as.logical(aa[[13L]])
+    spec_lf_yi      <- aa[[14L]] + 1L
+    spec_af_yi      <- aa[[15L]] + 1L
+    spec_yg_start   <- aa[[16L]] + 1L
+    spec_yg_count   <- aa[[17L]]
+    ag_gear_id      <- aa[[18L]] + 1L
+    ag_v_start      <- aa[[19L]] + 1L
+    ag_v_count      <- aa[[20L]]
+    av_h_start      <- aa[[21L]] + 1L
+    av_h_count      <- aa[[22L]]
+    ah_tot          <- aa[[23L]]
+    ah_ptr          <- aa[[24L]]
+    ao_len          <- aa[[25L]] + 1L
+    ao_sex          <- aa[[26L]] + 1L
+    ao_age          <- aa[[27L]] + 1L
+    ao_prb          <- aa[[28L]]
+    n_af_years      <- aa[[29L]]
+    n_af_yg         <- aa[[30L]]
+    spec_afg_start  <- aa[[31L]] + 1L
+    spec_afg_count  <- aa[[32L]]
+    afg_ann_out_idx <- aa[[33L]] + 1L
+    afg_ann_gear_id <- aa[[34L]] + 1L
+    afg_ann_lf_gi   <- aa[[35L]] + 1L
+    n_borrow_years  <- aa[[36L]]
+    bor_af_yi       <- aa[[37L]] + 1L
+    bor_lf_yi       <- aa[[38L]] + 1L
+    n_bor_afg       <- aa[[39L]]
+    afg_bor_out_idx <- aa[[40L]] + 1L
+    afg_bor_gear_id <- aa[[41L]] + 1L
+    afg_bor_lf_gi   <- aa[[42L]] + 1L
+
+    boot_ay  <- lapply(seq_len(n_af_years), function(i) matrix(0.0, nrow = n_age_cells, ncol = B))
+    boot_ayg <- lapply(seq_len(n_af_yg),    function(i) matrix(0.0, nrow = n_age_cells, ncol = B))
+    need_pool_boot <- alk_borrow_code > 0L && n_borrow_years > 0L
+  }
+
+  for (b in seq_len(B)) {
+    y_mat  <- matrix(0.0, nrow = n_cells, ncol = n_years)
+    yg_mat <- matrix(0.0, nrow = n_cells, ncol = n_yg)
+    if (has_age) {
+      y_raw_mat  <- matrix(0.0, nrow = n_raw_cells, ncol = n_years)
+      yg_raw_mat <- matrix(0.0, nrow = n_raw_cells, ncol = n_yg)
+    }
+
+    for (s in seq_len(n_strata)) {
+      V_s   <- s_v_count[s]
+      v_beg <- s_v_start[s]
+      yi    <- s_year_idx[s]
+      gi    <- s_yg_idx[s]
+
+      if (V_s >= 2L) {
+        u_v <- as.integer(stats::rmultinom(1L, size = V_s, prob = rep.int(1.0 / V_s, V_s)))
+        q_s_num <- numeric(n_cells)
+        if (has_age) q_raw_num <- numeric(n_raw_cells)
+        tot_snum  <- 0.0
+        tot_stons <- 0.0
+
+        for (v in which(u_v > 0L)) {
+          uv <- u_v[v]
+          vg <- v_beg + v - 1L
+          H_sv  <- v_h_count[vg]
+          h_beg <- v_h_start[vg]
+          m_h <- if (H_sv == 1L) uv else as.integer(stats::rmultinom(1L, size = uv * H_sv, prob = rep.int(1.0 / H_sv, H_sv)))
+
+          for (h in which(m_h > 0L)) {
+            mult <- m_h[h]
+            hh <- h_beg + h - 1L
+            w_num <- mult * h_snum[hh]
+            tot_snum  <- tot_snum  + w_num
+            tot_stons <- tot_stons + mult * h_stons[hh]
+
+            p0 <- h_ptr[hh] + 1L
+            p1 <- h_ptr[hh + 1L]
+            mh <- p1 - p0 + 1L
+            draw_sz <- max(1L, as.integer(mult * h_sfreq[hh]))
+
+            if (mh == 1L) {
+              q_s_num[h_cell[p0]] <- q_s_num[h_cell[p0]] + w_num
+              if (has_age) q_raw_num[h_raw[p0]] <- q_raw_num[h_raw[p0]] + w_num
+            } else {
+              rng <- p0:p1
+              cnt_j <- as.integer(stats::rmultinom(1L, size = draw_sz, prob = h_prb[rng]))
+              nz <- which(cnt_j > 0L)
+              contrib <- (w_num / draw_sz) * cnt_j[nz]
+              for (k in seq_along(nz)) {
+                jj <- p0 + nz[k] - 1L
+                q_s_num[h_cell[jj]] <- q_s_num[h_cell[jj]] + contrib[k]
+                if (has_age) q_raw_num[h_raw[jj]] <- q_raw_num[h_raw[jj]] + contrib[k]
+              }
+            }
+          }
+        }
+
+        if (tot_snum > 0) {
+          ave_wt_b <- if (tot_stons > 0) (tot_stons * 1000.0) / tot_snum else NA_real_
+          tnum_b   <- if (!is.na(ave_wt_b) && ave_wt_b > 0) s_tons[s] / (ave_wt_b / 1000.0) else s_tnum_obs[s]
+          wf <- tnum_b / tot_snum
+          y_mat[, yi]  <- y_mat[, yi]  + wf * q_s_num
+          yg_mat[, gi] <- yg_mat[, gi] + wf * q_s_num
+          if (has_age) {
+            y_raw_mat[, yi]  <- y_raw_mat[, yi]  + wf * q_raw_num
+            yg_raw_mat[, gi] <- yg_raw_mat[, gi] + wf * q_raw_num
+          }
+        }
+      } else {
+        H_sv  <- v_h_count[v_beg]
+        h_beg <- v_h_start[v_beg]
+        deff_b <- s_deff[s]
+
+        if (H_sv == 1L) {
+          hh <- h_beg
+          p0 <- h_ptr[hh] + 1L
+          p1 <- h_ptr[hh + 1L]
+          rng <- p0:p1
+          q_draw <- draw_dirichlet_multinom_pos(h_sfreq[hh], h_prb[rng], deff_b)
+          tnum <- s_tnum_obs[s]
+          for (k in seq_along(rng)) {
+            v_add <- tnum * q_draw[k]
+            if (v_add > 0) {
+              jj <- rng[k]
+              y_mat[h_cell[jj], yi]  <- y_mat[h_cell[jj], yi]  + v_add
+              yg_mat[h_cell[jj], gi] <- yg_mat[h_cell[jj], gi] + v_add
+              if (has_age) {
+                y_raw_mat[h_raw[jj], yi]  <- y_raw_mat[h_raw[jj], yi]  + v_add
+                yg_raw_mat[h_raw[jj], gi] <- yg_raw_mat[h_raw[jj], gi] + v_add
+              }
+            }
+          }
+        } else {
+          m_h <- as.integer(stats::rmultinom(1L, size = H_sv, prob = rep.int(1.0 / H_sv, H_sv)))
+          q_s_num <- numeric(n_cells)
+          if (has_age) q_raw_num <- numeric(n_raw_cells)
+          tot_snum  <- 0.0
+          tot_stons <- 0.0
+          s_deff_h <- if (deff_b > 1.0) sqrt(deff_b) else 1.0
+
+          for (h in which(m_h > 0L)) {
+            mult <- m_h[h]
+            hh <- h_beg + h - 1L
+            w_num <- mult * h_snum[hh]
+            tot_snum  <- tot_snum  + w_num
+            tot_stons <- tot_stons + mult * h_stons[hh]
+
+            p0 <- h_ptr[hh] + 1L
+            p1 <- h_ptr[hh + 1L]
+            rng <- p0:p1
+            q_draw <- draw_dirichlet_multinom_pos(mult * h_sfreq[hh], h_prb[rng], s_deff_h)
+            for (k in seq_along(rng)) {
+              if (q_draw[k] > 0) {
+                jj <- rng[k]
+                contrib <- w_num * q_draw[k]
+                q_s_num[h_cell[jj]] <- q_s_num[h_cell[jj]] + contrib
+                if (has_age) q_raw_num[h_raw[jj]] <- q_raw_num[h_raw[jj]] + contrib
+              }
+            }
+          }
+
+          if (tot_snum > 0) {
+            ave_wt_b <- if (tot_stons > 0) (tot_stons * 1000.0) / tot_snum else NA_real_
+            tnum_b   <- if (!is.na(ave_wt_b) && ave_wt_b > 0) s_tons[s] / (ave_wt_b / 1000.0) else s_tnum_obs[s]
+            wf <- tnum_b / tot_snum
+            y_mat[, yi]  <- y_mat[, yi]  + wf * q_s_num
+            yg_mat[, gi] <- yg_mat[, gi] + wf * q_s_num
+            if (has_age) {
+              y_raw_mat[, yi]  <- y_raw_mat[, yi]  + wf * q_raw_num
+              yg_raw_mat[, gi] <- yg_raw_mat[, gi] + wf * q_raw_num
+            }
+          }
+        }
+      }
+    }
+
+    for (yi in seq_len(n_years)) {
+      cs <- sum(y_mat[, yi])
+      if (cs > 0) boot_y[[yi]][, b] <- y_mat[, yi] / cs
+    }
+    for (gi in seq_len(n_yg)) {
+      cs <- sum(yg_mat[, gi])
+      if (cs > 0) boot_yg[[gi]][, b] <- yg_mat[, gi] / cs
+    }
+
+    if (has_age) {
+      for (yi in seq_len(n_years)) {
+        cs <- sum(y_raw_mat[, yi])
+        if (cs > 0) y_raw_mat[, yi] <- y_raw_mat[, yi] / cs
+      }
+      for (gi in seq_len(n_yg)) {
+        cs <- sum(yg_raw_mat[, gi])
+        if (cs > 0) yg_raw_mat[, gi] <- yg_raw_mat[, gi] / cs
+      }
+
+      if (need_pool_boot) {
+        pool_cnt_all <- matrix(0.0, nrow = max_raw_len, ncol = K_ages)
+        pool_cnt_g   <- lapply(1:3, function(i) matrix(0.0, nrow = max_raw_len, ncol = K_ages))
+        if (use_sex) {
+          pool_cnt_s  <- list(matrix(0.0, max_raw_len, K_ages), matrix(0.0, max_raw_len, K_ages))
+          pool_cnt_gs <- lapply(1:3, function(i) list(matrix(0.0, max_raw_len, K_ages), matrix(0.0, max_raw_len, K_ages)))
+        }
+      }
+
+      for (sy in seq_len(n_spec_years)) {
+        is_ann <- spec_is_annual[sy]
+        if (!is_ann && !need_pool_boot) next
+
+        cnt_y  <- matrix(0.0, nrow = max_raw_len, ncol = K_ages)
+        cnt_yg <- lapply(1:3, function(i) matrix(0.0, nrow = max_raw_len, ncol = K_ages))
+        if (use_sex) {
+          cnt_ys  <- list(matrix(0.0, max_raw_len, K_ages), matrix(0.0, max_raw_len, K_ages))
+          cnt_ygs <- lapply(1:3, function(i) list(matrix(0.0, max_raw_len, K_ages), matrix(0.0, max_raw_len, K_ages)))
+        }
+
+        ag_beg <- spec_yg_start[sy]
+        ag_cnt <- spec_yg_count[sy]
+        for (g_off in seq_len(ag_cnt)) {
+          ag   <- ag_beg + g_off - 1L
+          g_id <- ag_gear_id[ag]
+          V_a  <- ag_v_count[ag]
+          av_beg <- ag_v_start[ag]
+          u_va <- if (V_a == 1L) 1L else as.integer(stats::rmultinom(1L, size = V_a, prob = rep.int(1.0 / V_a, V_a)))
+
+          for (v in which(u_va > 0L)) {
+            uva <- u_va[v]
+            av <- av_beg + v - 1L
+            H_va   <- av_h_count[av]
+            ah_beg <- av_h_start[av]
+            m_ha <- if (H_va == 1L) uva else as.integer(stats::rmultinom(1L, size = uva * H_va, prob = rep.int(1.0 / H_va, H_va)))
+
+            for (h in which(m_ha > 0L)) {
+              mha <- m_ha[h]
+              ah <- ah_beg + h - 1L
+              draw_n <- as.integer(mha * ah_tot[ah])
+              p0 <- ah_ptr[ah] + 1L
+              p1 <- ah_ptr[ah + 1L]
+              rng <- p0:p1
+              cnt_draw <- if (length(rng) == 1L) draw_n else as.integer(stats::rmultinom(1L, size = draw_n, prob = ao_prb[rng]))
+
+              for (ci in which(cnt_draw > 0L)) {
+                pos_o <- rng[ci]
+                ll <- ao_len[pos_o]
+                aa_i <- ao_age[pos_o]
+                sx <- ao_sex[pos_o]
+                cc <- cnt_draw[ci]
+                cnt_y[ll, aa_i] <- cnt_y[ll, aa_i] + cc
+                cnt_yg[[g_id]][ll, aa_i] <- cnt_yg[[g_id]][ll, aa_i] + cc
+                if (use_sex && sx <= 2L) {
+                  cnt_ys[[sx]][ll, aa_i] <- cnt_ys[[sx]][ll, aa_i] + cc
+                  cnt_ygs[[g_id]][[sx]][ll, aa_i] <- cnt_ygs[[g_id]][[sx]][ll, aa_i] + cc
+                }
+              }
+            }
+          }
+        }
+
+        if (need_pool_boot) {
+          pool_cnt_all <- pool_cnt_all + cnt_y
+          for (g_i in 1:3) pool_cnt_g[[g_i]] <- pool_cnt_g[[g_i]] + cnt_yg[[g_i]]
+          if (use_sex) {
+            pool_cnt_s[[1L]] <- pool_cnt_s[[1L]] + cnt_ys[[1L]]
+            pool_cnt_s[[2L]] <- pool_cnt_s[[2L]] + cnt_ys[[2L]]
+            for (g_i in 1:3) {
+              pool_cnt_gs[[g_i]][[1L]] <- pool_cnt_gs[[g_i]][[1L]] + cnt_ygs[[g_i]][[1L]]
+              pool_cnt_gs[[g_i]][[2L]] <- pool_cnt_gs[[g_i]][[2L]] + cnt_ygs[[g_i]][[2L]]
+            }
+          }
+        }
+
+        if (!is_ann) next
+        yi_lf <- spec_lf_yi[sy]
+        af_yi <- spec_af_yi[sy]
+        if (yi_lf <= 0L || af_yi <= 0L) next
+
+        cnt_yc <- rowsum(cnt_y, l_to_coarse, reorder = TRUE)
+        if (nrow(cnt_yc) < n_coarse) {
+          full_yc <- matrix(0.0, nrow = n_coarse, ncol = K_ages)
+          full_yc[as.integer(rownames(cnt_yc)), ] <- cnt_yc
+          cnt_yc <- full_yc
+        }
+        prob_yc_exp <- norm_alk_with_fallback(cnt_yc, NULL)[l_to_coarse, , drop = FALSE]
+        prob_y <- norm_alk_with_fallback(cnt_y, prob_yc_exp)
+
+        if (!use_sex) {
+          boot_ay[[af_yi]][, b] <- project_forward_alk_vec(y_raw_mat[, yi_lf], max_raw_len, FALSE, prob_y)
+        } else {
+          prob_ys1 <- norm_alk_with_fallback(cnt_ys[[1L]], prob_y)
+          prob_ys2 <- norm_alk_with_fallback(cnt_ys[[2L]], prob_y)
+          boot_ay[[af_yi]][, b] <- project_forward_alk_vec(y_raw_mat[, yi_lf], max_raw_len, TRUE, prob_y, prob_ys1, prob_ys2)
+        }
+
+        afg_cnt <- spec_afg_count[sy]
+        if (afg_cnt > 0L) {
+          afg_beg <- spec_afg_start[sy]
+          for (k in seq_len(afg_cnt)) {
+            idx_m  <- afg_beg + k - 1L
+            out_gi <- afg_ann_out_idx[idx_m]
+            g_id   <- afg_ann_gear_id[idx_m]
+            lf_gi  <- afg_ann_lf_gi[idx_m]
+            if (lf_gi <= 0L || out_gi <= 0L) next
+
+            pg_base <- if (alk_by_gear) norm_alk_with_fallback(cnt_yg[[g_id]], prob_y) else prob_y
+            if (!use_sex) {
+              boot_ayg[[out_gi]][, b] <- project_forward_alk_vec(yg_raw_mat[, lf_gi], max_raw_len, FALSE, pg_base)
+            } else {
+              if (alk_by_gear) {
+                fb1 <- norm_alk_with_fallback(cnt_yg[[g_id]], prob_ys1)
+                fb2 <- norm_alk_with_fallback(cnt_yg[[g_id]], prob_ys2)
+                pg1 <- norm_alk_with_fallback(cnt_ygs[[g_id]][[1L]], fb1)
+                pg2 <- norm_alk_with_fallback(cnt_ygs[[g_id]][[2L]], fb2)
+              } else {
+                pg1 <- prob_ys1
+                pg2 <- prob_ys2
+              }
+              boot_ayg[[out_gi]][, b] <- project_forward_alk_vec(yg_raw_mat[, lf_gi], max_raw_len, TRUE, pg_base, pg1, pg2)
+            }
+          }
+        }
+      }
+
+      if (need_pool_boot && sum(pool_cnt_all) > 0) {
+        if (alk_borrow_code == 1L) {
+          pool_cnt_yc <- rowsum(pool_cnt_all, l_to_coarse, reorder = TRUE)
+          if (nrow(pool_cnt_yc) < n_coarse) {
+            full_pyc <- matrix(0.0, nrow = n_coarse, ncol = K_ages)
+            full_pyc[as.integer(rownames(pool_cnt_yc)), ] <- pool_cnt_yc
+            pool_cnt_yc <- full_pyc
+          }
+          p_pool_yc  <- norm_alk_coarse_nearest(pool_cnt_yc)[l_to_coarse, , drop = FALSE]
+          p_pool_all <- norm_alk_with_fallback(pool_cnt_all, p_pool_yc)
+          if (use_sex) {
+            p_pool_s1 <- norm_alk_with_fallback(pool_cnt_s[[1L]], p_pool_all)
+            p_pool_s2 <- norm_alk_with_fallback(pool_cnt_s[[2L]], p_pool_all)
+          }
+
+          for (bi in seq_len(n_borrow_years)) {
+            af_yi <- bor_af_yi[bi]
+            yi_lf <- bor_lf_yi[bi]
+            if (yi_lf > 0L && af_yi > 0L) {
+              boot_ay[[af_yi]][, b] <- project_forward_alk_vec(
+                y_raw_mat[, yi_lf], max_raw_len, use_sex, p_pool_all,
+                if (use_sex) p_pool_s1 else NULL, if (use_sex) p_pool_s2 else NULL
+              )
+            }
+          }
+          if (n_bor_afg > 0L) {
+            for (k in seq_len(n_bor_afg)) {
+              out_gi <- afg_bor_out_idx[k]
+              g_id   <- afg_bor_gear_id[k]
+              lf_gi  <- afg_bor_lf_gi[k]
+              if (lf_gi <= 0L || out_gi <= 0L) next
+              pg_base <- if (alk_by_gear) norm_alk_with_fallback(pool_cnt_g[[g_id]], p_pool_all) else p_pool_all
+              if (!use_sex) {
+                boot_ayg[[out_gi]][, b] <- project_forward_alk_vec(yg_raw_mat[, lf_gi], max_raw_len, FALSE, pg_base)
+              } else {
+                if (alk_by_gear) {
+                  fb1 <- norm_alk_with_fallback(pool_cnt_g[[g_id]], p_pool_s1)
+                  fb2 <- norm_alk_with_fallback(pool_cnt_g[[g_id]], p_pool_s2)
+                  pg1 <- norm_alk_with_fallback(pool_cnt_gs[[g_id]][[1L]], fb1)
+                  pg2 <- norm_alk_with_fallback(pool_cnt_gs[[g_id]][[2L]], fb2)
+                } else {
+                  pg1 <- p_pool_s1
+                  pg2 <- p_pool_s2
+                }
+                boot_ayg[[out_gi]][, b] <- project_forward_alk_vec(yg_raw_mat[, lf_gi], max_raw_len, TRUE, pg_base, pg1, pg2)
+              }
+            }
+          }
+        } else if (alk_borrow_code == 2L) {
+          G_all_b <- counts_to_ialk_G(pool_cnt_all, S_kern_boot, fallback_G = NULL, min_col_n = 1L)
+          G_s_b <- if (use_sex) {
+            list(
+              counts_to_ialk_G(pool_cnt_s[[1L]], S_kern_boot, G_all_b, 5L),
+              counts_to_ialk_G(pool_cnt_s[[2L]], S_kern_boot, G_all_b, 5L)
+            )
+          } else NULL
+
+          for (bi in seq_len(n_borrow_years)) {
+            af_yi <- bor_af_yi[bi]
+            yi_lf <- bor_lf_yi[bi]
+            if (yi_lf > 0L && af_yi > 0L) {
+              boot_ay[[af_yi]][, b] <- deconvolve_ialk_vec(
+                y_raw_mat[, yi_lf], max_raw_len, use_sex, G_all_b, G_s_b,
+                max_iter = ialk_max_iter, tol = ialk_tol
+              )
+            }
+          }
+          if (n_bor_afg > 0L) {
+            for (k in seq_len(n_bor_afg)) {
+              out_gi <- afg_bor_out_idx[k]
+              g_id   <- afg_bor_gear_id[k]
+              lf_gi  <- afg_bor_lf_gi[k]
+              if (lf_gi <= 0L || out_gi <= 0L) next
+              Gg_b <- if (alk_by_gear) counts_to_ialk_G(pool_cnt_g[[g_id]], S_kern_boot, G_all_b, 5L) else G_all_b
+              Ggs_b <- if (use_sex) {
+                if (alk_by_gear) {
+                  list(
+                    counts_to_ialk_G(pool_cnt_gs[[g_id]][[1L]], S_kern_boot, Gg_b, 5L),
+                    counts_to_ialk_G(pool_cnt_gs[[g_id]][[2L]], S_kern_boot, Gg_b, 5L)
+                  )
+                } else G_s_b
+              } else NULL
+              boot_ayg[[out_gi]][, b] <- deconvolve_ialk_vec(
+                yg_raw_mat[, lf_gi], max_raw_len, use_sex, Gg_b, Ggs_b,
+                max_iter = ialk_max_iter, tol = ialk_tol
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+
+  list(boot_y, boot_yg, boot_ay, boot_ayg)
+}
+
+#' @noRd
 run_three_stage_bootstrap <- function(
   y_kept,
   CATCHT4,
@@ -333,6 +958,11 @@ run_three_stage_bootstrap <- function(
   max_age = 14L,
   alk_by_gear = TRUE,
   alk_bin_fallback_cm = 5L,
+  alk_borrow = "none",
+  min_ages = 1L,
+  ialk_smooth_sd = 1.5,
+  ialk_max_iter = 200L,
+  ialk_tol = 1e-7,
   boot_n = 500L,
   boot_seed = NULL,
   default_deff = 3.0
@@ -340,9 +970,8 @@ run_three_stage_bootstrap <- function(
   if (!is.null(boot_seed)) set.seed(as.integer(boot_seed))
   B <- as.integer(boot_n)
   use_sex <- isTRUE(SEX)
-
-  # Map output cells (1..n_cells) matching exact ordering of LF1 / LF1.1
   sexs <- c("1", "2", "3")
+  gear_levels <- c("POT", "TRW", "HAL")
   K_bins <- length(target_bins)
   bin_map <- stats::setNames(seq_along(target_bins), as.character(target_bins))
 
@@ -357,9 +986,11 @@ run_three_stage_bootstrap <- function(
     yk[, CELL_ID := (SEX_IDX - 1L) * K_bins + BIN_IDX]
   }
 
-  # Track 1-cm raw cells if AGE = TRUE
+  alk_borrow_mode <- normalize_alk_borrow(alk_borrow)
+  has_age_boot <- isTRUE(AGE) && !is.null(ages) && nrow(ages) > 0L && !is.null(AF1) && nrow(AF1) > 0L
+
   max_raw_len <- as.integer(ceiling(max(c(yk$LENGTH, if (!is.null(ages) && nrow(ages) > 0L) ages$LENGTH else 1))))
-  if (AGE) {
+  if (has_age_boot) {
     yk[, RAW_LEN_INT := pmax(1L, pmin(max_raw_len, as.integer(round(LENGTH))))]
     n_raw_cells <- if (!use_sex) max_raw_len else 3L * max_raw_len
     if (!use_sex) {
@@ -367,12 +998,12 @@ run_three_stage_bootstrap <- function(
     } else {
       yk[, RAW_CELL_ID := (match(SEX, sexs) - 1L) * max_raw_len + RAW_LEN_INT]
     }
+  } else {
+    n_raw_cells <- 0L
   }
 
-  # Estimate empirical cluster overdispersion (`deff`) for Option A borrowing on V=1 / H=1 strata
   deff_hier <- estimate_borrowed_deff_hierarchy(yk, cell_col = "CELL_ID", default_deff = default_deff)
 
-  # Pre-index strata, vessels, and hauls into compact R lists for fast C-level inner loop
   yk[, STRATUM_KEY := paste(YEAR, AREA2, GEAR, MONTH, sep = "_")]
   strata_meta <- unique(
     yk[, .(STRATUM_KEY, YEAR, AREA2, GEAR, MONTH, YAGM_TONS, YAGM_TNUM, YAGM_NHAUL, YAGM_NVESSEL)],
@@ -381,6 +1012,7 @@ run_three_stage_bootstrap <- function(
   data.table::setorder(strata_meta, YEAR, GEAR, AREA2, MONTH)
   strata_meta[, S_IDX := .I]
   strata_meta[, DEFF_BORROW := lookup_stratum_deff(strata_meta, deff_hier, default_deff = default_deff)]
+  n_strata <- nrow(strata_meta)
 
   yk <- merge(yk, strata_meta[, .(STRATUM_KEY, S_IDX)], by = "STRATUM_KEY")
 
@@ -392,74 +1024,32 @@ run_three_stage_bootstrap <- function(
   hauls_dt[, H_IDX := .I]
   n_total_hauls <- nrow(hauls_dt)
 
+  ves_dt <- hauls_dt[, .(H_START = min(H_IDX) - 1L, H_COUNT = .N), by = .(S_IDX, VESSEL_UID)]
+  ves_dt[, V_IDX := .I]
+  str_v_dt <- ves_dt[, .(V_START = min(V_IDX) - 1L, V_COUNT = .N), by = .(S_IDX)]
+  data.table::setorder(str_v_dt, S_IDX)
+
   yk <- merge(yk, hauls_dt[, .(S_IDX, HAUL_UID, H_IDX)], by = c("S_IDX", "HAUL_UID"))
 
-  haul_bin_split <- split(yk[, .(CELL_ID, SUM_FREQUENCY)], yk$H_IDX)
-  haul_cells_idx <- vector("list", n_total_hauls)
-  haul_cells_prb <- vector("list", n_total_hauls)
-  for (h in seq_len(n_total_hauls)) {
-    sub <- haul_bin_split[[as.character(h)]]
-    agg <- sub[, .(F = sum(SUM_FREQUENCY)), by = .(CELL_ID)]
-    haul_cells_idx[[h]] <- agg$CELL_ID
-    haul_cells_prb[[h]] <- agg$F / sum(agg$F)
+  if (!has_age_boot) {
+    hc_dt <- yk[, .(F = sum(SUM_FREQUENCY)), by = .(H_IDX, CELL_ID)]
+    data.table::setorder(hc_dt, H_IDX, CELL_ID)
+    hc_dt[, PRB := F / sum(F), by = .(H_IDX)]
+    h_raw_0 <- integer(0)
+  } else {
+    hc_dt <- yk[, .(F = sum(SUM_FREQUENCY)), by = .(H_IDX, CELL_ID, RAW_CELL_ID)]
+    data.table::setorder(hc_dt, H_IDX, CELL_ID, RAW_CELL_ID)
+    hc_dt[, PRB := F / sum(F), by = .(H_IDX)]
+    h_raw_0 <- as.integer(hc_dt$RAW_CELL_ID - 1L)
   }
-
-  if (AGE) {
-    haul_raw_split <- split(yk[, .(RAW_CELL_ID, SUM_FREQUENCY)], yk$H_IDX)
-    haul_raw_idx <- vector("list", n_total_hauls)
-    haul_raw_prb <- vector("list", n_total_hauls)
-    for (h in seq_len(n_total_hauls)) {
-      sub <- haul_raw_split[[as.character(h)]]
-      agg <- sub[, .(F = sum(SUM_FREQUENCY)), by = .(RAW_CELL_ID)]
-      haul_raw_idx[[h]] <- agg$RAW_CELL_ID
-      haul_raw_prb[[h]] <- agg$F / sum(agg$F)
-    }
-  }
-
-  h_snum  <- hauls_dt$YAGMH_SNUM
-  h_stons <- hauls_dt$YAGMH_STONS
-  h_sfreq <- hauls_dt$YAGMH_SFREQ
-
-  n_strata <- nrow(strata_meta)
-  str_vessels <- vector("list", n_strata)
-  str_obs_idx <- vector("list", n_strata)
-  str_obs_prb <- vector("list", n_strata)
-  str_raw_idx <- if (AGE) vector("list", n_strata) else NULL
-  str_raw_prb <- if (AGE) vector("list", n_strata) else NULL
-  str_nfish   <- integer(n_strata)
-
-  hauls_by_s <- split(hauls_dt, hauls_dt$S_IDX)
-  for (s in seq_len(n_strata)) {
-    hs <- hauls_by_s[[as.character(s)]]
-    v_split <- split(hs$H_IDX, hs$VESSEL_UID)
-    str_vessels[[s]] <- v_split
-    str_nfish[s] <- as.integer(sum(hs$YAGMH_SFREQ))
-
-    if (length(v_split) == 1L) {
-      h_ids <- hs$H_IDX
-      acc <- numeric(n_cells)
-      for (hh in h_ids) {
-        acc[haul_cells_idx[[hh]]] <- acc[haul_cells_idx[[hh]]] + h_snum[hh] * haul_cells_prb[[hh]]
-      }
-      nz <- which(acc > 0)
-      str_obs_idx[[s]] <- nz
-      str_obs_prb[[s]] <- acc[nz] / sum(acc[nz])
-
-      if (AGE) {
-        acc_r <- numeric(n_raw_cells)
-        for (hh in h_ids) {
-          acc_r[haul_raw_idx[[hh]]] <- acc_r[haul_raw_idx[[hh]]] + h_snum[hh] * haul_raw_prb[[hh]]
-        }
-        nz_r <- which(acc_r > 0)
-        str_raw_idx[[s]] <- nz_r
-        str_raw_prb[[s]] <- acc_r[nz_r] / sum(acc_r[nz_r])
-      }
-    }
-  }
+  h_counts <- tabulate(hc_dt$H_IDX, nbins = n_total_hauls)
+  h_ptr_0  <- as.integer(c(0L, cumsum(h_counts)))
+  h_cell_0 <- as.integer(hc_dt$CELL_ID - 1L)
+  h_prb_v  <- as.double(hc_dt$PRB)
 
   years_vec <- sort(unique(strata_meta$YEAR))
   n_years <- length(years_vec)
-  s_year_idx <- match(strata_meta$YEAR, years_vec)
+  s_year_idx_0 <- as.integer(match(strata_meta$YEAR, years_vec) - 1L)
 
   yg_meta <- unique(strata_meta[, .(YEAR, GEAR)])
   data.table::setorder(yg_meta, YEAR, GEAR)
@@ -467,16 +1057,9 @@ run_three_stage_bootstrap <- function(
   n_yg <- nrow(yg_meta)
   strata_meta <- merge(strata_meta, yg_meta, by = c("YEAR", "GEAR"), sort = FALSE)
   data.table::setorder(strata_meta, S_IDX)
-  s_yg_idx   <- strata_meta$YG_IDX
-  s_tons     <- strata_meta$YAGM_TONS
-  s_tnum_obs <- strata_meta$YAGM_TNUM
-  s_deff     <- strata_meta$DEFF_BORROW
+  s_yg_idx_0 <- as.integer(strata_meta$YG_IDX - 1L)
 
-  boot_y  <- lapply(seq_len(n_years), function(i) matrix(0.0, nrow = n_cells, ncol = B))
-  boot_yg <- lapply(seq_len(n_yg),    function(i) matrix(0.0, nrow = n_cells, ncol = B))
-
-  # Pre-index fast matrix-based 3-stage Age hierarchy (`Vessel -> Haul -> Otolith`) if AGE = TRUE
-  has_age_boot <- AGE && !is.null(ages) && nrow(ages) > 0L && !is.null(AF1) && nrow(AF1) > 0L
+  age_args <- NULL
   if (has_age_boot) {
     age_vec <- seq.int(as.integer(min_age), as.integer(max_age))
     K_ages <- length(age_vec)
@@ -484,363 +1067,200 @@ run_three_stage_bootstrap <- function(
     bw <- max(1L, as.integer(alk_bin_fallback_cm))
     l_to_coarse <- as.integer(floor(seq_len(max_raw_len) / bw)) + 1L
     n_coarse <- max(l_to_coarse)
+    alk_borrow_code <- match(alk_borrow_mode, c("none", "pool", "ialk")) - 1L
+    S_kern_boot <- if (alk_borrow_code == 2L) make_ialk_smoother(max_raw_len, ialk_smooth_sd) else numeric(0)
 
     ages_idx_dt <- data.table::copy(ages)
     if (!"VESSEL_UID" %in% names(ages_idx_dt)) ages_idx_dt[, VESSEL_UID := HAUL_UID]
     ages_idx_dt[, `:=`(
+      GEAR_ID = match(GEAR, gear_levels) - 1L,
       LEN_INT = pmax(1L, pmin(max_raw_len, as.integer(round(LENGTH)))),
       SEX_INT = match(SEX, sexs),
       AGE_INT = match(AGE_BIN, age_vec)
     )]
-    ages_idx_dt <- ages_idx_dt[!is.na(AGE_INT) & !is.na(SEX_INT)]
+    ages_idx_dt <- ages_idx_dt[!is.na(AGE_INT) & !is.na(SEX_INT) & !is.na(GEAR_ID)]
 
     af_years <- sort(unique(AF1$YEAR))
-    boot_ay <- stats::setNames(
-      lapply(af_years, function(yr) matrix(0.0, nrow = n_age_cells, ncol = B)),
-      as.character(af_years)
-    )
+    annual_af_years <- if ("ALK_METHOD" %in% names(AF1)) {
+      sort(unique(AF1[ALK_METHOD == "annual", YEAR]))
+    } else {
+      af_years
+    }
+    borrow_af_years <- setdiff(af_years, annual_af_years)
+
     af_yg_meta <- unique(AF1.1[, .(YEAR, GEAR)])
     data.table::setorder(af_yg_meta, YEAR, GEAR)
     af_yg_keys <- paste(af_yg_meta$YEAR, af_yg_meta$GEAR, sep = "_")
-    boot_ayg <- stats::setNames(
-      lapply(af_yg_keys, function(k) matrix(0.0, nrow = n_age_cells, ncol = B)),
-      af_yg_keys
-    )
 
-    age_by_year <- lapply(stats::setNames(af_years, as.character(af_years)), function(yr) {
-      sub_y <- ages_idx_dt[YEAR == yr]
-      g_list <- lapply(split(sub_y, sub_y$GEAR), function(gdt) {
-        h_agg <- gdt[, .(CNT = .N), by = .(VESSEL_UID, HAUL_UID, LEN_INT, SEX_INT, AGE_INT)]
-        u_h <- unique(h_agg[, .(VESSEL_UID, HAUL_UID)])
-        u_h[, AH_IDX := .I]
-        h_agg <- merge(h_agg, u_h, by = c("VESSEL_UID", "HAUL_UID"))
-        h_sp <- split(h_agg, h_agg$AH_IDX)
-        nh <- nrow(u_h)
-        h_len <- vector("list", nh)
-        h_sex <- vector("list", nh)
-        h_age <- vector("list", nh)
-        h_prb <- vector("list", nh)
-        h_tot <- integer(nh)
-        for (i in seq_len(nh)) {
-          hi_dt <- h_sp[[as.character(i)]]
-          h_len[[i]] <- hi_dt$LEN_INT
-          h_sex[[i]] <- hi_dt$SEX_INT
-          h_age[[i]] <- hi_dt$AGE_INT
-          tot_i <- sum(hi_dt$CNT)
-          h_tot[i] <- tot_i
-          h_prb[[i]] <- hi_dt$CNT / tot_i
-        }
-        v_split <- split(u_h$AH_IDX, u_h$VESSEL_UID)
-        list(v_split = v_split, h_len = h_len, h_sex = h_sex, h_age = h_age, h_prb = h_prb, h_tot = h_tot)
-      })
-      list(
-        yr_idx_in_lf  = match(yr, years_vec),
-        yg_rows_in_af = which(af_yg_meta$YEAR == yr),
-        gears         = g_list
-      )
-    })
+    ao_dt <- ages_idx_dt[, .(CNT = .N), by = .(YEAR, GEAR_ID, VESSEL_UID, HAUL_UID, LEN_INT, SEX_INT, AGE_INT)]
+    data.table::setorder(ao_dt, YEAR, GEAR_ID, VESSEL_UID, HAUL_UID, LEN_INT, SEX_INT, AGE_INT)
 
-    norm_alk_with_fallback <- function(cnt_mat, fb_prob_mat = NULL) {
-      rs <- rowSums(cnt_mat)
-      out <- matrix(0.0, nrow = nrow(cnt_mat), ncol = ncol(cnt_mat))
-      pos <- rs > 0
-      if (any(pos)) out[pos, ] <- cnt_mat[pos, , drop = FALSE] / rs[pos]
-      if (!is.null(fb_prob_mat) && any(!pos)) {
-        out[!pos, ] <- fb_prob_mat[!pos, , drop = FALSE]
+    ah_meta <- unique(ao_dt[, .(YEAR, GEAR_ID, VESSEL_UID, HAUL_UID)])
+    ah_meta[, AH_IDX := .I]
+    n_age_hauls <- nrow(ah_meta)
+
+    ao_dt <- merge(ao_dt, ah_meta, by = c("YEAR", "GEAR_ID", "VESSEL_UID", "HAUL_UID"), sort = FALSE)
+    data.table::setorder(ao_dt, AH_IDX, LEN_INT, SEX_INT, AGE_INT)
+    ah_tot_dt <- ao_dt[, .(CNT = sum(CNT)), by = .(AH_IDX)]
+    data.table::setorder(ah_tot_dt, AH_IDX)
+    ao_dt[, PRB := CNT / sum(CNT), by = .(AH_IDX)]
+    ah_counts <- tabulate(ao_dt$AH_IDX, nbins = n_age_hauls)
+    ah_ptr_0  <- as.integer(c(0L, cumsum(ah_counts)))
+
+    av_meta <- ah_meta[, .(H_START = min(AH_IDX) - 1L, H_COUNT = .N), by = .(YEAR, GEAR_ID, VESSEL_UID)]
+    av_meta[, AV_IDX := .I]
+    ag_meta <- av_meta[, .(V_START = min(AV_IDX) - 1L, V_COUNT = .N), by = .(YEAR, GEAR_ID)]
+    ag_meta[, AG_IDX := .I]
+    sy_meta <- ag_meta[, .(V_START = min(AG_IDX) - 1L, V_COUNT = .N), by = .(YEAR)]
+    data.table::setorder(sy_meta, YEAR)
+    sy_meta[, SY_IDX := .I]
+
+    spec_years <- sy_meta$YEAR
+    n_spec_years <- length(spec_years)
+    spec_is_annual <- as.integer(spec_years %in% annual_af_years)
+    spec_lf_yi <- as.integer(ifelse(is.na(match(spec_years, years_vec)), -1L, match(spec_years, years_vec) - 1L))
+    spec_af_yi <- as.integer(ifelse(is.na(match(spec_years, af_years)),  -1L, match(spec_years, af_years)  - 1L))
+
+    ann_afg_rows <- which(af_yg_meta$YEAR %in% annual_af_years)
+    spec_afg_start <- integer(n_spec_years)
+    spec_afg_count <- integer(n_spec_years)
+    afg_ann_out_idx <- integer(0)
+    afg_ann_gear_id <- integer(0)
+    afg_ann_lf_gi   <- integer(0)
+    if (length(ann_afg_rows) > 0L) {
+      ann_sub <- data.table::copy(af_yg_meta[ann_afg_rows])
+      ann_sub[, `:=`(
+        OUT_IDX = ann_afg_rows - 1L,
+        GEAR_ID = match(GEAR, gear_levels) - 1L,
+        SY_POS  = match(YEAR, spec_years)
+      )]
+      ann_sub <- merge(ann_sub, yg_meta[, .(YEAR, GEAR, YG_IDX)], by = c("YEAR", "GEAR"), all.x = TRUE, sort = FALSE)
+      ann_sub[, LF_GI := ifelse(is.na(YG_IDX), -1L, YG_IDX - 1L)]
+      ann_sub <- ann_sub[!is.na(SY_POS)]
+      data.table::setorder(ann_sub, SY_POS, OUT_IDX)
+      if (nrow(ann_sub) > 0L) {
+        afg_ann_out_idx <- as.integer(ann_sub$OUT_IDX)
+        afg_ann_gear_id <- as.integer(ann_sub$GEAR_ID)
+        afg_ann_lf_gi   <- as.integer(ann_sub$LF_GI)
+        cnt_sy <- tabulate(ann_sub$SY_POS, nbins = n_spec_years)
+        spec_afg_count <- as.integer(cnt_sy)
+        spec_afg_start <- as.integer(c(0L, cumsum(cnt_sy))[seq_len(n_spec_years)])
       }
-      out
     }
+
+    bor_af_yi <- if (length(borrow_af_years) > 0L) as.integer(match(borrow_af_years, af_years) - 1L) else integer(0)
+    bor_lf_yi <- if (length(borrow_af_years) > 0L) {
+      m_b <- match(borrow_af_years, years_vec)
+      as.integer(ifelse(is.na(m_b), -1L, m_b - 1L))
+    } else integer(0)
+
+    bor_afg_rows <- which(af_yg_meta$YEAR %in% borrow_af_years)
+    if (length(bor_afg_rows) > 0L) {
+      bor_sub <- data.table::copy(af_yg_meta[bor_afg_rows])
+      bor_sub[, `:=`(
+        OUT_IDX = bor_afg_rows - 1L,
+        GEAR_ID = match(GEAR, gear_levels) - 1L
+      )]
+      bor_sub <- merge(bor_sub, yg_meta[, .(YEAR, GEAR, YG_IDX)], by = c("YEAR", "GEAR"), all.x = TRUE, sort = FALSE)
+      data.table::setorder(bor_sub, OUT_IDX)
+      afg_bor_out_idx <- as.integer(bor_sub$OUT_IDX)
+      afg_bor_gear_id <- as.integer(bor_sub$GEAR_ID)
+      afg_bor_lf_gi   <- as.integer(ifelse(is.na(bor_sub$YG_IDX), -1L, bor_sub$YG_IDX - 1L))
+    } else {
+      afg_bor_out_idx <- integer(0)
+      afg_bor_gear_id <- integer(0)
+      afg_bor_lf_gi   <- integer(0)
+    }
+
+    age_args <- list(
+      as.integer(max_raw_len),
+      as.integer(n_raw_cells),
+      as.integer(K_ages),
+      as.integer(n_age_cells),
+      as.integer(n_coarse),
+      as.integer(l_to_coarse - 1L),
+      as.integer(isTRUE(alk_by_gear)),
+      as.integer(alk_borrow_code),
+      as.integer(ialk_max_iter),
+      as.double(ialk_tol),
+      as.double(S_kern_boot),
+      as.integer(n_spec_years),
+      as.integer(spec_is_annual),
+      as.integer(spec_lf_yi),
+      as.integer(spec_af_yi),
+      as.integer(sy_meta$V_START),
+      as.integer(sy_meta$V_COUNT),
+      as.integer(ag_meta$GEAR_ID),
+      as.integer(ag_meta$V_START),
+      as.integer(ag_meta$V_COUNT),
+      as.integer(av_meta$H_START),
+      as.integer(av_meta$H_COUNT),
+      as.integer(ah_tot_dt$CNT),
+      as.integer(ah_ptr_0),
+      as.integer(ao_dt$LEN_INT - 1L),
+      as.integer(ao_dt$SEX_INT - 1L),
+      as.integer(ao_dt$AGE_INT - 1L),
+      as.double(ao_dt$PRB),
+      as.integer(length(af_years)),
+      as.integer(nrow(af_yg_meta)),
+      as.integer(spec_afg_start),
+      as.integer(spec_afg_count),
+      as.integer(afg_ann_out_idx),
+      as.integer(afg_ann_gear_id),
+      as.integer(afg_ann_lf_gi),
+      as.integer(length(borrow_af_years)),
+      as.integer(bor_af_yi),
+      as.integer(bor_lf_yi),
+      as.integer(length(afg_bor_out_idx)),
+      as.integer(afg_bor_out_idx),
+      as.integer(afg_bor_gear_id),
+      as.integer(afg_bor_lf_gi)
+    )
   }
 
-  ## --- Main Bootstrap Loop (b = 1 .. B) ---
-  for (b in seq_len(B)) {
-    y_mat  <- matrix(0.0, nrow = n_cells, ncol = n_years)
-    yg_mat <- matrix(0.0, nrow = n_cells, ncol = n_yg)
-    if (has_age_boot) {
-      y_raw_mat  <- matrix(0.0, nrow = n_raw_cells, ncol = n_years)
-      yg_raw_mat <- matrix(0.0, nrow = n_raw_cells, ncol = n_yg)
+  c_args <- list(
+    as.integer(B),
+    as.integer(n_cells),
+    as.integer(n_years),
+    as.integer(n_yg),
+    as.integer(n_strata),
+    as.integer(use_sex),
+    s_year_idx_0,
+    s_yg_idx_0,
+    as.double(strata_meta$YAGM_TONS),
+    as.double(strata_meta$YAGM_TNUM),
+    as.double(strata_meta$DEFF_BORROW),
+    as.integer(str_v_dt$V_START),
+    as.integer(str_v_dt$V_COUNT),
+    as.integer(ves_dt$H_START),
+    as.integer(ves_dt$H_COUNT),
+    as.double(hauls_dt$YAGMH_SNUM),
+    as.double(hauls_dt$YAGMH_STONS),
+    as.integer(round(hauls_dt$YAGMH_SFREQ)),
+    h_ptr_0,
+    h_cell_0,
+    h_raw_0,
+    h_prb_v,
+    as.integer(has_age_boot),
+    age_args
+  )
+
+  res_boot <- if (has_c_bootstrap_kernel()) {
+    if ("fmacomp" %in% names(getLoadedDLLs()) &&
+        is.loaded("C_run_three_stage_bootstrap", PACKAGE = "fmacomp")) {
+      .Call("C_run_three_stage_bootstrap", c_args, PACKAGE = "fmacomp")
+    } else {
+      .Call("C_run_three_stage_bootstrap", c_args)
     }
+  } else {
+    run_bootstrap_csr_r(c_args)
+  }
 
-    for (s in seq_len(n_strata)) {
-      v_list <- str_vessels[[s]]
-      V_s <- length(v_list)
-      yi <- s_year_idx[s]
-      gi <- s_yg_idx[s]
-
-      if (V_s >= 2L) {
-        u_v <- as.integer(stats::rmultinom(1L, size = V_s, prob = rep.int(1.0 / V_s, V_s)))
-        sel_v <- which(u_v > 0L)
-
-        q_s_num <- numeric(n_cells)
-        if (has_age_boot) q_raw_num <- numeric(n_raw_cells)
-        tot_snum  <- 0.0
-        tot_stons <- 0.0
-
-        for (vi in sel_v) {
-          h_vec <- v_list[[vi]]
-          H_sv <- length(h_vec)
-          m_h <- if (H_sv == 1L) {
-            u_v[vi]
-          } else {
-            as.integer(stats::rmultinom(1L, size = u_v[vi] * H_sv, prob = rep.int(1.0 / H_sv, H_sv)))
-          }
-
-          for (hi in which(m_h > 0L)) {
-            hh <- h_vec[hi]
-            mult <- m_h[hi]
-            w_num <- mult * h_snum[hh]
-            tot_snum  <- tot_snum  + w_num
-            tot_stons <- tot_stons + mult * h_stons[hh]
-
-            draw_size <- as.integer(mult * h_sfreq[hh])
-            idx_c <- haul_cells_idx[[hh]]
-            prb_c <- haul_cells_prb[[hh]]
-            q_h_b <- if (length(idx_c) == 1L) {
-              1.0
-            } else {
-              as.numeric(stats::rmultinom(1L, size = draw_size, prob = prb_c)) / draw_size
-            }
-            q_s_num[idx_c] <- q_s_num[idx_c] + w_num * q_h_b
-
-            if (has_age_boot) {
-              idx_r <- haul_raw_idx[[hh]]
-              prb_r <- haul_raw_prb[[hh]]
-              if (!use_sex && identical(target_bins, as.numeric(seq_len(max_raw_len)))) {
-                q_raw_num[idx_r] <- q_raw_num[idx_r] + w_num * q_h_b
-              } else {
-                q_hr_b <- if (length(idx_r) == 1L) {
-                  1.0
-                } else {
-                  as.numeric(stats::rmultinom(1L, size = draw_size, prob = prb_r)) / draw_size
-                }
-                q_raw_num[idx_r] <- q_raw_num[idx_r] + w_num * q_hr_b
-              }
-            }
-          }
-        }
-
-        q_s <- q_s_num / tot_snum
-        ave_wt_b <- if (tot_stons > 0 && tot_snum > 0) (tot_stons * 1000.0) / tot_snum else NA_real_
-        tnum_b <- if (!is.na(ave_wt_b) && ave_wt_b > 0) s_tons[s] / (ave_wt_b / 1000.0) else s_tnum_obs[s]
-
-        y_mat[, yi]  <- y_mat[, yi]  + tnum_b * q_s
-        yg_mat[, gi] <- yg_mat[, gi] + tnum_b * q_s
-
-        if (has_age_boot) {
-          q_s_raw <- q_raw_num / tot_snum
-          y_raw_mat[, yi]  <- y_raw_mat[, yi]  + tnum_b * q_s_raw
-          yg_raw_mat[, gi] <- yg_raw_mat[, gi] + tnum_b * q_s_raw
-        }
-      } else {
-        h_vec <- v_list[[1L]]
-        H_sv <- length(h_vec)
-        deff_b <- s_deff[s]
-
-        if (H_sv == 1L) {
-          idx_s <- str_obs_idx[[s]]
-          q_pos_b <- draw_dirichlet_multinom_pos(str_nfish[s], str_obs_prb[[s]], deff_b)
-          y_mat[idx_s, yi]  <- y_mat[idx_s, yi]  + s_tnum_obs[s] * q_pos_b
-          yg_mat[idx_s, gi] <- yg_mat[idx_s, gi] + s_tnum_obs[s] * q_pos_b
-
-          if (has_age_boot) {
-            idx_sr <- str_raw_idx[[s]]
-            q_rpos_b <- draw_dirichlet_multinom_pos(str_nfish[s], str_raw_prb[[s]], deff_b)
-            y_raw_mat[idx_sr, yi]  <- y_raw_mat[idx_sr, yi]  + s_tnum_obs[s] * q_rpos_b
-            yg_raw_mat[idx_sr, gi] <- yg_raw_mat[idx_sr, gi] + s_tnum_obs[s] * q_rpos_b
-          }
-        } else {
-          m_h <- as.integer(stats::rmultinom(1L, size = H_sv, prob = rep.int(1.0 / H_sv, H_sv)))
-          q_s_num <- numeric(n_cells)
-          if (has_age_boot) q_raw_num <- numeric(n_raw_cells)
-          tot_snum  <- 0.0
-          tot_stons <- 0.0
-
-          for (hi in which(m_h > 0L)) {
-            hh <- h_vec[hi]
-            mult <- m_h[hi]
-            w_num <- mult * h_snum[hh]
-            tot_snum  <- tot_snum  + w_num
-            tot_stons <- tot_stons + mult * h_stons[hh]
-
-            idx_c <- haul_cells_idx[[hh]]
-            q_h_b <- draw_dirichlet_multinom_pos(mult * h_sfreq[hh], haul_cells_prb[[hh]], sqrt(deff_b))
-            q_s_num[idx_c] <- q_s_num[idx_c] + w_num * q_h_b
-
-            if (has_age_boot) {
-              idx_r <- haul_raw_idx[[hh]]
-              q_hr_b <- draw_dirichlet_multinom_pos(mult * h_sfreq[hh], haul_raw_prb[[hh]], sqrt(deff_b))
-              q_raw_num[idx_r] <- q_raw_num[idx_r] + w_num * q_hr_b
-            }
-          }
-          q_s <- q_s_num / tot_snum
-          ave_wt_b <- if (tot_stons > 0 && tot_snum > 0) (tot_stons * 1000.0) / tot_snum else NA_real_
-          tnum_b <- if (!is.na(ave_wt_b) && ave_wt_b > 0) s_tons[s] / (ave_wt_b / 1000.0) else s_tnum_obs[s]
-
-          y_mat[, yi]  <- y_mat[, yi]  + tnum_b * q_s
-          yg_mat[, gi] <- yg_mat[, gi] + tnum_b * q_s
-
-          if (has_age_boot) {
-            q_s_raw <- q_raw_num / tot_snum
-            y_raw_mat[, yi]  <- y_raw_mat[, yi]  + tnum_b * q_s_raw
-            yg_raw_mat[, gi] <- yg_raw_mat[, gi] + tnum_b * q_s_raw
-          }
-        }
-      }
-    }
-
-    for (yi in seq_len(n_years)) {
-      cs <- sum(y_mat[, yi])
-      if (cs > 0) boot_y[[yi]][, b] <- y_mat[, yi] / cs
-    }
-    for (gi in seq_len(n_yg)) {
-      cs <- sum(yg_mat[, gi])
-      if (cs > 0) boot_yg[[gi]][, b] <- yg_mat[, gi] / cs
-    }
-
-    if (has_age_boot) {
-      for (yi in seq_len(n_years)) {
-        cs <- sum(y_raw_mat[, yi])
-        if (cs > 0) y_raw_mat[, yi] <- y_raw_mat[, yi] / cs
-      }
-      for (gi in seq_len(n_yg)) {
-        cs <- sum(yg_raw_mat[, gi])
-        if (cs > 0) yg_raw_mat[, gi] <- yg_raw_mat[, gi] / cs
-      }
-
-      for (yr_c in names(age_by_year)) {
-        y_info <- age_by_year[[yr_c]]
-        yi_lf <- y_info$yr_idx_in_lf
-        if (is.na(yi_lf)) next
-
-        cnt_y  <- matrix(0.0, nrow = max_raw_len, ncol = K_ages)
-        cnt_yc <- matrix(0.0, nrow = n_coarse,    ncol = K_ages)
-        if (use_sex) {
-          cnt_ys <- list(
-            matrix(0.0, nrow = max_raw_len, ncol = K_ages),
-            matrix(0.0, nrow = max_raw_len, ncol = K_ages)
-          )
-        }
-        cnt_yg  <- list()
-        cnt_ygs <- list()
-
-        for (gr_name in names(y_info$gears)) {
-          gobj <- y_info$gears[[gr_name]]
-          V_a <- length(gobj$v_split)
-          u_va <- if (V_a == 1L) 1L else as.integer(stats::rmultinom(1L, size = V_a, prob = rep.int(1.0 / V_a, V_a)))
-
-          mat_g <- matrix(0.0, nrow = max_raw_len, ncol = K_ages)
-          if (use_sex) {
-            mat_gs <- list(
-              matrix(0.0, nrow = max_raw_len, ncol = K_ages),
-              matrix(0.0, nrow = max_raw_len, ncol = K_ages)
-            )
-          }
-
-          for (vi in which(u_va > 0L)) {
-            h_ids <- gobj$v_split[[vi]]
-            H_va <- length(h_ids)
-            m_ha <- if (H_va == 1L) {
-              u_va[vi]
-            } else {
-              as.integer(stats::rmultinom(1L, size = u_va[vi] * H_va, prob = rep.int(1.0 / H_va, H_va)))
-            }
-            for (hi in which(m_ha > 0L)) {
-              ah <- h_ids[hi]
-              draw_n <- as.integer(m_ha[hi] * gobj$h_tot[ah])
-              prb_a <- gobj$h_prb[[ah]]
-              cnt_draw <- if (length(prb_a) == 1L) {
-                draw_n
-              } else {
-                as.integer(stats::rmultinom(1L, size = draw_n, prob = prb_a))
-              }
-              ls_v <- gobj$h_len[[ah]]
-              as_v <- gobj$h_age[[ah]]
-              sx_v <- gobj$h_sex[[ah]]
-              for (ci in which(cnt_draw > 0L)) {
-                ll <- ls_v[ci]
-                aa <- as_v[ci]
-                cc <- cnt_draw[ci]
-                mat_g[ll, aa] <- mat_g[ll, aa] + cc
-                if (use_sex && sx_v[ci] <= 2L) {
-                  mat_gs[[sx_v[ci]]][ll, aa] <- mat_gs[[sx_v[ci]]][ll, aa] + cc
-                }
-              }
-            }
-          }
-
-          cnt_y <- cnt_y + mat_g
-          cnt_yg[[gr_name]] <- mat_g
-          if (use_sex) {
-            cnt_ys[[1L]] <- cnt_ys[[1L]] + mat_gs[[1L]]
-            cnt_ys[[2L]] <- cnt_ys[[2L]] + mat_gs[[2L]]
-            cnt_ygs[[gr_name]] <- mat_gs
-          }
-        }
-
-        for (ll in seq_len(max_raw_len)) {
-          rs_l <- sum(cnt_y[ll, ])
-          if (rs_l > 0) {
-            cc_idx <- l_to_coarse[ll]
-            cnt_yc[cc_idx, ] <- cnt_yc[cc_idx, ] + cnt_y[ll, ]
-          }
-        }
-        prob_yc_by_c <- norm_alk_with_fallback(cnt_yc, NULL)
-        prob_yc_expanded <- prob_yc_by_c[l_to_coarse, , drop = FALSE]
-        prob_y <- norm_alk_with_fallback(cnt_y, prob_yc_expanded)
-
-        if (!use_sex) {
-          v_a <- as.numeric(crossprod(y_raw_mat[, yi_lf], prob_y))
-          sa <- sum(v_a)
-          if (sa > 0) boot_ay[[yr_c]][, b] <- v_a / sa
-        } else {
-          prob_ys1 <- norm_alk_with_fallback(cnt_ys[[1L]], prob_y)
-          prob_ys2 <- norm_alk_with_fallback(cnt_ys[[2L]], prob_y)
-          v1 <- as.numeric(crossprod(y_raw_mat[1:max_raw_len, yi_lf], prob_ys1))
-          v2 <- as.numeric(crossprod(y_raw_mat[(max_raw_len + 1L):(2L * max_raw_len), yi_lf], prob_ys2))
-          v3 <- as.numeric(crossprod(y_raw_mat[(2L * max_raw_len + 1L):(3L * max_raw_len), yi_lf], prob_y))
-          va_all <- c(v1, v2, v3)
-          sa <- sum(va_all)
-          if (sa > 0) boot_ay[[yr_c]][, b] <- va_all / sa
-        }
-
-        for (r_i in y_info$yg_rows_in_af) {
-          gr_c <- af_yg_meta$GEAR[r_i]
-          key_c <- af_yg_keys[r_i]
-          gi_lf <- yg_meta[YEAR == as.integer(yr_c) & GEAR == gr_c, YG_IDX]
-          if (length(gi_lf) == 0L) next
-
-          prob_g_base <- if (alk_by_gear && !is.null(cnt_yg[[gr_c]])) {
-            norm_alk_with_fallback(cnt_yg[[gr_c]], prob_y)
-          } else {
-            prob_y
-          }
-
-          if (!use_sex) {
-            vg <- as.numeric(crossprod(yg_raw_mat[, gi_lf], prob_g_base))
-            sg <- sum(vg)
-            if (sg > 0) boot_ayg[[key_c]][, b] <- vg / sg
-          } else {
-            prob_ys1 <- norm_alk_with_fallback(cnt_ys[[1L]], prob_y)
-            prob_ys2 <- norm_alk_with_fallback(cnt_ys[[2L]], prob_y)
-            if (alk_by_gear && !is.null(cnt_ygs[[gr_c]])) {
-              fb1 <- norm_alk_with_fallback(cnt_yg[[gr_c]], prob_ys1)
-              fb2 <- norm_alk_with_fallback(cnt_yg[[gr_c]], prob_ys2)
-              pg1 <- norm_alk_with_fallback(cnt_ygs[[gr_c]][[1L]], fb1)
-              pg2 <- norm_alk_with_fallback(cnt_ygs[[gr_c]][[2L]], fb2)
-            } else {
-              pg1 <- prob_ys1
-              pg2 <- prob_ys2
-            }
-            vg1 <- as.numeric(crossprod(yg_raw_mat[1:max_raw_len, gi_lf], pg1))
-            vg2 <- as.numeric(crossprod(yg_raw_mat[(max_raw_len + 1L):(2L * max_raw_len), gi_lf], pg2))
-            vg3 <- as.numeric(crossprod(yg_raw_mat[(2L * max_raw_len + 1L):(3L * max_raw_len), gi_lf], prob_g_base))
-            vg_all <- c(vg1, vg2, vg3)
-            sg <- sum(vg_all)
-            if (sg > 0) boot_ayg[[key_c]][, b] <- vg_all / sg
-          }
-        }
-      }
-    }
+  boot_y  <- res_boot[[1L]]
+  boot_yg <- res_boot[[2L]]
+  if (has_age_boot) {
+    boot_ay  <- stats::setNames(res_boot[[3L]], as.character(af_years))
+    boot_ayg <- stats::setNames(res_boot[[4L]], af_yg_keys)
   }
 
   ## --- Populate BootESS (Harmonic Mean) & BootESS_VR on Length & Age Tables ---
@@ -939,6 +1359,29 @@ run_three_stage_bootstrap <- function(
 #'   `(YEAR, GEAR)` first before falling back to `YEAR`-pooled ALK.
 #' @param alk_bin_fallback_cm Integer coarse length-bin width (cm) used as the
 #'   terminal ALK fallback for unaged tail lengths (default `5L`).
+#' @param alk_borrow Character strategy for length-sampled years with fewer than
+#'   `min_ages` aged otoliths (including `0` otoliths):
+#'   * `"none"` (default, Option 1): Strictly within-year empirical ALK; years
+#'     with `< min_ages` otoliths are omitted from `age_single` / `age_by_gear`.
+#'   * `"ialk"` (Option 2): Kimura & Chikuni (1987) / Hoenig & Heisey (1987)
+#'     Iterated ALK (EM deconvolution) using the multi-year smoothed size-at-age
+#'     inverse key \eqn{\hat{P}(L \mid A)} updated against each target year's
+#'     1-cm catch-weighted length modes (avoids cross-year cohort smearing).
+#'   * `"pool"` (Option 4): Multi-year pooled empirical forward ALK
+#'     \eqn{\hat{P}_{\text{pool}}(A \mid L)} across all aged years (suitable for
+#'     data-poor / low-recruitment-variability stocks).
+#' @param min_ages Numeric minimum within-year aged otoliths required to use an
+#'   annual empirical ALK (default `1L`). Years with `< min_ages` otoliths are
+#'   omitted when `alk_borrow = "none"`, or estimated via `"ialk"` / `"pool"`
+#'   when `alk_borrow` is enabled (set `min_ages = Inf` to apply `"ialk"` or
+#'   `"pool"` across all years).
+#' @param ialk_smooth_sd Numeric Gaussian kernel bandwidth (cm) applied across
+#'   1-cm length bins when constructing the inverse key \eqn{\hat{P}(L \mid A)}
+#'   for `alk_borrow = "ialk"` (default `1.5`).
+#' @param ialk_max_iter Integer maximum EM iterations for `alk_borrow = "ialk"`
+#'   (default `200L`).
+#' @param ialk_tol Numeric EM convergence tolerance on `max(abs(pi_new - pi))`
+#'   for `alk_borrow = "ialk"` (default `1e-7`).
 #' @param boot_ess Logical; if `TRUE`, runs the 3-stage hierarchical bootstrap
 #'   (`Vessel -> Haul -> Fish/Otolith`) with Option A Dirichlet-Multinomial
 #'   variance borrowing on single-vessel/single-haul strata.
@@ -953,9 +1396,16 @@ run_three_stage_bootstrap <- function(
 #'   `age_by_gear`, `catch_coverage`, and `borrowed_deff`.
 #' @export
 #' @references
+#' Hoenig, J. M., & Heisey, D. M. (1987). Use of a log-linear model with the EM
+#' algorithm to correct estimates of stock composition and to convert length to
+#' age. *Transactions of the American Fisheries Society*, 116(2), 232-243.
+#'
 #' Hulson, P.-J. F., Hanselman, D. H., & Quinn, T. J. II (2012). Determining
 #' effective sample size in integrated age-structured assessment models.
 #' *ICES Journal of Marine Science*, 69(2), 281-292.
+#'
+#' Kimura, D. K., & Chikuni, S. (1987). Mixtures of empirical distributions: an
+#' iterative application of the age-length key. *Biometrics*, 43(1), 23-35.
 #'
 #' McAllister, M. K., & Ianelli, J. N. (1997). Bayesian stock assessment using
 #' catch-age data and the sampling - importance resampling algorithm.
@@ -978,11 +1428,17 @@ compute_catch_compositions <- function(
   max_age = 14L,
   alk_by_gear = TRUE,
   alk_bin_fallback_cm = 5L,
+  alk_borrow = c("none", "ialk", "pool"),
+  min_ages = 1L,
+  ialk_smooth_sd = 1.5,
+  ialk_max_iter = 200L,
+  ialk_tol = 1e-7,
   boot_ess = FALSE,
   boot_n = 500L,
   boot_seed = NULL,
   default_deff = 3.0
 ) {
+  alk_borrow <- normalize_alk_borrow(alk_borrow)
   valid_gears <- c("POT", "TRW", "HAL")
 
   ## 1. Expand Blend/CAS catch tonnage (TONS) to total catch numbers (YAGM_TNUM)
@@ -1252,18 +1708,33 @@ compute_catch_compositions <- function(
       AF1.1 <- data.table::data.table()
     } else {
       ages <- prepare_age_records(age_dt, min_age = min_age, max_age = max_age, valid_gears = valid_gears)
-      age_res <- project_alk_age_compositions(
-        LF1                 = lf1_raw1cm,
-        LF1.1               = lf2_raw1cm,
-        ages                = ages,
-        SEX                 = SEX,
-        min_age             = min_age,
-        max_age             = max_age,
-        alk_by_gear         = alk_by_gear,
-        alk_bin_fallback_cm = alk_bin_fallback_cm
-      )
-      AF1   <- age_res$age_single[, `:=`(BootESS = NA_real_, BootESS_VR = NA_real_)]
-      AF1.1 <- age_res$age_by_gear[, `:=`(BootESS = NA_real_, BootESS_VR = NA_real_)]
+      if (nrow(ages) == 0L) {
+        warning("AGE = TRUE requested, but no observer age records met min_age/gear filters.", call. = FALSE)
+        AF1 <- data.table::data.table()
+        AF1.1 <- data.table::data.table()
+      } else {
+        max_raw_len_age <- as.integer(ceiling(max(c(y_kept$LENGTH, ages$LENGTH, 1))))
+        age_res <- project_alk_age_compositions(
+          LF1                 = lf1_raw1cm,
+          LF1.1               = lf2_raw1cm,
+          ages                = ages,
+          SEX                 = SEX,
+          min_age             = min_age,
+          max_age             = max_age,
+          alk_by_gear         = alk_by_gear,
+          alk_bin_fallback_cm = alk_bin_fallback_cm,
+          alk_borrow          = alk_borrow,
+          min_ages            = min_ages,
+          max_raw_len         = max_raw_len_age,
+          ialk_smooth_sd      = ialk_smooth_sd,
+          ialk_max_iter       = ialk_max_iter,
+          ialk_tol            = ialk_tol
+        )
+        AF1   <- age_res$age_single
+        AF1.1 <- age_res$age_by_gear
+        if (nrow(AF1) > 0L)   AF1[, `:=`(BootESS = NA_real_, BootESS_VR = NA_real_)]
+        if (nrow(AF1.1) > 0L) AF1.1[, `:=`(BootESS = NA_real_, BootESS_VR = NA_real_)]
+      }
     }
   }
 
@@ -1285,6 +1756,11 @@ compute_catch_compositions <- function(
       max_age             = max_age,
       alk_by_gear         = alk_by_gear,
       alk_bin_fallback_cm = alk_bin_fallback_cm,
+      alk_borrow          = alk_borrow,
+      min_ages            = min_ages,
+      ialk_smooth_sd      = ialk_smooth_sd,
+      ialk_max_iter       = ialk_max_iter,
+      ialk_tol            = ialk_tol,
       boot_n              = boot_n,
       boot_seed           = boot_seed,
       default_deff        = default_deff
@@ -1360,12 +1836,37 @@ project_alk_age_compositions <- function(
   min_age,
   max_age,
   alk_by_gear = TRUE,
-  alk_bin_fallback_cm = 5L
+  alk_bin_fallback_cm = 5L,
+  alk_borrow = "none",
+  min_ages = 1L,
+  max_raw_len = NULL,
+  ialk_smooth_sd = 1.5,
+  ialk_max_iter = 200L,
+  ialk_tol = 1e-7
 ) {
+  alk_borrow <- normalize_alk_borrow(alk_borrow)
+  min_ages_num <- as.numeric(min_ages)
+  if (is.na(min_ages_num) || min_ages_num < 1) min_ages_num <- 1
+
   age_vec <- seq.int(as.integer(min_age), as.integer(max_age))
+  K_ages <- length(age_vec)
+  sexs <- c("1", "2", "3")
   bw <- max(1L, as.integer(alk_bin_fallback_cm))
+  if (is.null(max_raw_len)) {
+    max_raw_len <- as.integer(ceiling(max(c(LF1$LENGTH, ages$LENGTH, 1))))
+  }
+
   ages <- data.table::copy(ages)
   ages[, L_COARSE := floor(LENGTH / bw) * bw]
+
+  all_lf_years <- sort(unique(LF1$YEAR))
+  yr_age_totals <- ages[, .(N_TOT = .N), by = .(YEAR)]
+  annual_years <- sort(intersect(all_lf_years, yr_age_totals[N_TOT >= min_ages_num, YEAR]))
+  borrow_years <- if (alk_borrow == "none") integer(0) else sort(setdiff(all_lf_years, annual_years))
+
+  if (length(annual_years) == 0L && length(borrow_years) == 0L) {
+    return(list(age_single = data.table::data.table(), age_by_gear = data.table::data.table()))
+  }
 
   make_alk <- function(dt, by_cols) {
     cnt <- dt[, .(N_AGE = .N), by = c(by_cols, "AGE_BIN")]
@@ -1374,222 +1875,376 @@ project_alk_age_compositions <- function(
     cnt
   }
 
-  alk_y_len    <- make_alk(ages, c("YEAR", "LENGTH"))
-  alk_y_coarse <- make_alk(ages, c("YEAR", "L_COARSE"))
-  alk_ys_len   <- make_alk(ages[SEX %in% c("1", "2")], c("YEAR", "SEX", "LENGTH"))
-  alk_yg_len   <- make_alk(ages, c("YEAR", "GEAR", "LENGTH"))
-  alk_ygs_len  <- make_alk(ages[SEX %in% c("1", "2")], c("YEAR", "GEAR", "SEX", "LENGTH"))
+  # Helper converting raw 1-cm LF slice for one year (or year-gear) into dense vector
+  lf_slice_to_raw_vec <- function(sub_dt, use_sex_flag) {
+    li <- pmax(1L, pmin(max_raw_len, as.integer(round(sub_dt$LENGTH))))
+    if (!use_sex_flag) {
+      vec <- numeric(max_raw_len)
+      for (k in seq_along(li)) vec[li[k]] <- vec[li[k]] + sub_dt$FREQ[k]
+    } else {
+      vec <- numeric(3L * max_raw_len)
+      si <- match(sub_dt$SEX, sexs)
+      ok <- !is.na(si)
+      ci <- (si[ok] - 1L) * max_raw_len + li[ok]
+      fq <- sub_dt$FREQ[ok]
+      for (k in seq_along(ci)) vec[ci[k]] <- vec[ci[k]] + fq[k]
+    }
+    sv <- sum(vec)
+    if (sv > 0) vec / sv else vec
+  }
 
-  aged_years <- sort(unique(ages$YEAR))
+  ## ---------------------------------------------------------------------------
+  ## Part 1: Annual Empirical ALK for `annual_years` (`N_TOT >= min_ages`)
+  ## ---------------------------------------------------------------------------
+  AF1_ann <- NULL
+  AF11_ann <- NULL
+  if (length(annual_years) > 0L) {
+    ages_ann <- ages[YEAR %in% annual_years]
+    alk_y_len    <- make_alk(ages_ann, c("YEAR", "LENGTH"))
+    alk_y_coarse <- make_alk(ages_ann, c("YEAR", "L_COARSE"))
+    alk_ys_len   <- make_alk(ages_ann[SEX %in% c("1", "2")], c("YEAR", "SEX", "LENGTH"))
+    alk_yg_len   <- make_alk(ages_ann, c("YEAR", "GEAR", "LENGTH"))
+    alk_ygs_len  <- make_alk(ages_ann[SEX %in% c("1", "2")], c("YEAR", "GEAR", "SEX", "LENGTH"))
 
-  ## --- A. Single-Fleet Catch-at-Age ---
-  lf_s <- data.table::copy(LF1[YEAR %in% aged_years & FREQ > 0])
-  lf_s[, `:=`(CELL_ID = .I, L_COARSE = floor(LENGTH / bw) * bw)]
+    # A1. Single-Fleet Annual
+    lf_s <- data.table::copy(LF1[YEAR %in% annual_years & FREQ > 0])
+    lf_s[, `:=`(CELL_ID = .I, L_COARSE = floor(LENGTH / bw) * bw)]
+
+    if (!SEX) {
+      matched_exact <- merge(lf_s, alk_y_len, by = c("YEAR", "LENGTH"), allow.cartesian = TRUE)
+      matched_exact[, EXACT_ALK := TRUE]
+      unmatched <- lf_s[!CELL_ID %in% unique(matched_exact$CELL_ID)]
+      matched_fb <- merge(unmatched, alk_y_coarse, by = c("YEAR", "L_COARSE"), allow.cartesian = TRUE)
+      matched_fb[, EXACT_ALK := FALSE]
+      proj_s <- data.table::rbindlist(list(matched_exact, matched_fb), use.names = TRUE, fill = TRUE)
+
+      af_raw <- proj_s[, .(WEIGHT_AGE = sum(FREQ * P_AGE)), by = .(YEAR, AGE = AGE_BIN)]
+      af_raw[, FREQ := WEIGHT_AGE / sum(WEIGHT_AGE), by = .(YEAR)]
+      cov_s <- proj_s[, .(ALK_EXACT_COV = sum(FREQ[EXACT_ALK] * P_AGE[EXACT_ALK])), by = .(YEAR)]
+
+      grid_s <- data.table::CJ(YEAR = sort(unique(af_raw$YEAR)), AGE = age_vec)
+      AF1_ann <- merge(grid_s, af_raw[, .(YEAR, AGE, FREQ)], by = c("YEAR", "AGE"), all.x = TRUE)
+      AF1_ann[is.na(FREQ), FREQ := 0]
+      AF1_ann <- merge(AF1_ann, cov_s, by = "YEAR", all.x = TRUE)
+      AF1_ann[, ALK_METHOD := "annual"]
+    } else {
+      m1 <- merge(lf_s, alk_ys_len, by = c("YEAR", "SEX", "LENGTH"), allow.cartesian = TRUE)
+      m1[, EXACT_ALK := TRUE]
+      rem1 <- lf_s[!CELL_ID %in% unique(m1$CELL_ID)]
+      m2 <- merge(rem1, alk_y_len, by = c("YEAR", "LENGTH"), allow.cartesian = TRUE)
+      m2[, EXACT_ALK := TRUE]
+      rem2 <- rem1[!CELL_ID %in% unique(m2$CELL_ID)]
+      m3 <- merge(rem2, alk_y_coarse, by = c("YEAR", "L_COARSE"), allow.cartesian = TRUE)
+      m3[, EXACT_ALK := FALSE]
+      proj_s <- data.table::rbindlist(list(m1, m2, m3), use.names = TRUE, fill = TRUE)
+
+      af_raw <- proj_s[, .(WEIGHT_AGE = sum(FREQ * P_AGE)), by = .(YEAR, SEX, AGE = AGE_BIN)]
+      af_raw[, FREQ := WEIGHT_AGE / sum(WEIGHT_AGE), by = .(YEAR)]
+
+      grid_s <- data.table::CJ(YEAR = sort(unique(af_raw$YEAR)), SEX = sexs, AGE = age_vec)
+      AF1_ann <- merge(grid_s, af_raw[, .(YEAR, SEX, AGE, FREQ)], by = c("YEAR", "SEX", "AGE"), all.x = TRUE)
+      AF1_ann[is.na(FREQ), FREQ := 0]
+      AF1_ann[, ALK_METHOD := "annual"]
+    }
+
+    # B1. Multi-Gear Annual
+    lf_g <- data.table::copy(LF1.1[YEAR %in% annual_years & FREQ > 0])
+    lf_g[, `:=`(CELL_ID = .I, L_COARSE = floor(LENGTH / bw) * bw)]
+
+    if (!SEX) {
+      if (alk_by_gear) {
+        g1 <- merge(lf_g, alk_yg_len, by = c("YEAR", "GEAR", "LENGTH"), allow.cartesian = TRUE)
+        g1[, EXACT_ALK := TRUE]
+        grem1 <- lf_g[!CELL_ID %in% unique(g1$CELL_ID)]
+      } else {
+        g1 <- data.table::data.table()
+        grem1 <- lf_g
+      }
+      g2 <- merge(grem1, alk_y_len, by = c("YEAR", "LENGTH"), allow.cartesian = TRUE)
+      g2[, EXACT_ALK := !alk_by_gear]
+      grem2 <- grem1[!CELL_ID %in% unique(g2$CELL_ID)]
+      g3 <- merge(grem2, alk_y_coarse, by = c("YEAR", "L_COARSE"), allow.cartesian = TRUE)
+      g3[, EXACT_ALK := FALSE]
+      proj_g <- data.table::rbindlist(list(g1, g2, g3), use.names = TRUE, fill = TRUE)
+
+      af_g_raw <- proj_g[, .(WEIGHT_AGE = sum(FREQ * P_AGE)), by = .(YEAR, GEAR, AGE = AGE_BIN)]
+      af_g_raw[, FREQ := WEIGHT_AGE / sum(WEIGHT_AGE), by = .(YEAR, GEAR)]
+
+      yg_aged <- unique(af_g_raw[, .(YEAR, GEAR)])
+      grid_g <- yg_aged[, .(AGE = age_vec), by = .(YEAR, GEAR)]
+      AF11_ann <- merge(grid_g, af_g_raw[, .(YEAR, GEAR, AGE, FREQ)], by = c("YEAR", "GEAR", "AGE"), all.x = TRUE)
+      AF11_ann[is.na(FREQ), FREQ := 0]
+      AF11_ann[, ALK_METHOD := "annual"]
+    } else {
+      if (alk_by_gear) {
+        g1 <- merge(lf_g, alk_ygs_len, by = c("YEAR", "GEAR", "SEX", "LENGTH"), allow.cartesian = TRUE)
+        grem1 <- lf_g[!CELL_ID %in% unique(g1$CELL_ID)]
+        g2 <- merge(grem1, alk_yg_len, by = c("YEAR", "GEAR", "LENGTH"), allow.cartesian = TRUE)
+        grem2 <- grem1[!CELL_ID %in% unique(g2$CELL_ID)]
+      } else {
+        g1 <- data.table::data.table()
+        g2 <- data.table::data.table()
+        grem2 <- lf_g
+      }
+      g3 <- merge(grem2, alk_ys_len, by = c("YEAR", "SEX", "LENGTH"), allow.cartesian = TRUE)
+      grem3 <- grem2[!CELL_ID %in% unique(g3$CELL_ID)]
+      g4 <- merge(grem3, alk_y_len, by = c("YEAR", "LENGTH"), allow.cartesian = TRUE)
+      grem4 <- grem3[!CELL_ID %in% unique(g4$CELL_ID)]
+      g5 <- merge(grem4, alk_y_coarse, by = c("YEAR", "L_COARSE"), allow.cartesian = TRUE)
+      proj_g <- data.table::rbindlist(list(g1, g2, g3, g4, g5), use.names = TRUE, fill = TRUE)
+
+      af_g_raw <- proj_g[, .(WEIGHT_AGE = sum(FREQ * P_AGE)), by = .(YEAR, GEAR, SEX, AGE = AGE_BIN)]
+      af_g_raw[, FREQ := WEIGHT_AGE / sum(WEIGHT_AGE), by = .(YEAR, GEAR)]
+
+      yg_aged <- unique(af_g_raw[, .(YEAR, GEAR)])
+      grid_g <- yg_aged[, data.table::CJ(SEX = sexs, AGE = age_vec), by = .(YEAR, GEAR)]
+      AF11_ann <- merge(grid_g, af_g_raw[, .(YEAR, GEAR, SEX, AGE, FREQ)],
+                        by = c("YEAR", "GEAR", "SEX", "AGE"), all.x = TRUE)
+      AF11_ann[is.na(FREQ), FREQ := 0]
+      AF11_ann[, ALK_METHOD := "annual"]
+    }
+  }
+
+  ## ---------------------------------------------------------------------------
+  ## Part 2: Borrowed Years (`"pool"` or `"ialk"` for `N_TOT < min_ages`)
+  ## ---------------------------------------------------------------------------
+  AF1_bor <- NULL
+  AF11_bor <- NULL
+  if (length(borrow_years) > 0L) {
+    l_to_coarse <- as.integer(floor(seq_len(max_raw_len) / bw)) + 1L
+    n_coarse <- max(l_to_coarse)
+
+    # Assemble multi-year pooled count matrices across ALL available otoliths in `ages`
+    ages_m <- data.table::copy(ages)
+    ages_m[, `:=`(
+      LEN_INT = pmax(1L, pmin(max_raw_len, as.integer(round(LENGTH)))),
+      SEX_INT = match(SEX, sexs),
+      AGE_INT = match(AGE_BIN, age_vec)
+    )]
+    ages_m <- ages_m[!is.na(AGE_INT) & !is.na(SEX_INT)]
+
+    pool_cnt_all <- matrix(0.0, nrow = max_raw_len, ncol = K_ages)
+    pool_cnt_s   <- if (SEX) list(matrix(0.0, max_raw_len, K_ages), matrix(0.0, max_raw_len, K_ages)) else NULL
+    pool_cnt_g   <- list()
+    pool_cnt_gs  <- list()
+
+    agg_all <- ages_m[, .(CNT = .N), by = .(GEAR, SEX_INT, LEN_INT, AGE_INT)]
+    for (r_i in seq_len(nrow(agg_all))) {
+      gr <- agg_all$GEAR[r_i]
+      sx <- agg_all$SEX_INT[r_i]
+      ll <- agg_all$LEN_INT[r_i]
+      aa <- agg_all$AGE_INT[r_i]
+      cc <- agg_all$CNT[r_i]
+
+      pool_cnt_all[ll, aa] <- pool_cnt_all[ll, aa] + cc
+      if (SEX && sx <= 2L) pool_cnt_s[[sx]][ll, aa] <- pool_cnt_s[[sx]][ll, aa] + cc
+
+      if (is.null(pool_cnt_g[[gr]])) pool_cnt_g[[gr]] <- matrix(0.0, max_raw_len, K_ages)
+      pool_cnt_g[[gr]][ll, aa] <- pool_cnt_g[[gr]][ll, aa] + cc
+      if (SEX) {
+        if (is.null(pool_cnt_gs[[gr]])) {
+          pool_cnt_gs[[gr]] <- list(matrix(0.0, max_raw_len, K_ages), matrix(0.0, max_raw_len, K_ages))
+        }
+        if (sx <= 2L) pool_cnt_gs[[gr]][[sx]][ll, aa] <- pool_cnt_gs[[gr]][[sx]][ll, aa] + cc
+      }
+    }
+
+    if (alk_borrow == "pool") {
+      pool_cnt_yc <- matrix(0.0, nrow = n_coarse, ncol = K_ages)
+      for (ll in seq_len(max_raw_len)) {
+        rs_l <- sum(pool_cnt_all[ll, ])
+        if (rs_l > 0) {
+          cc_idx <- l_to_coarse[ll]
+          pool_cnt_yc[cc_idx, ] <- pool_cnt_yc[cc_idx, ] + pool_cnt_all[ll, ]
+        }
+      }
+      p_pool_yc  <- norm_alk_coarse_nearest(pool_cnt_yc)[l_to_coarse, , drop = FALSE]
+      p_pool_all <- norm_alk_with_fallback(pool_cnt_all, p_pool_yc)
+      exact_1cm_pos <- which(rowSums(pool_cnt_all) > 0)
+      if (SEX) {
+        p_pool_s1 <- norm_alk_with_fallback(pool_cnt_s[[1L]], p_pool_all)
+        p_pool_s2 <- norm_alk_with_fallback(pool_cnt_s[[2L]], p_pool_all)
+      }
+    } else if (alk_borrow == "ialk") {
+      S_kern_pt <- make_ialk_smoother(max_raw_len, ialk_smooth_sd)
+      G_all_pt  <- counts_to_ialk_G(pool_cnt_all, S_kern_pt, fallback_G = NULL, min_col_n = 1L)
+      G_s_pt <- if (SEX) {
+        list(
+          counts_to_ialk_G(pool_cnt_s[[1L]], S_kern_pt, G_all_pt, 5L),
+          counts_to_ialk_G(pool_cnt_s[[2L]], S_kern_pt, G_all_pt, 5L)
+        )
+      } else NULL
+    }
+
+    # A2. Single-Fleet Borrowed Years
+    bor_s_rows <- lapply(borrow_years, function(yr_b) {
+      sub_lf <- LF1[YEAR == yr_b & FREQ > 0]
+      p_raw <- lf_slice_to_raw_vec(sub_lf, SEX)
+      if (alk_borrow == "pool") {
+        p_age <- project_forward_alk_vec(p_raw, max_raw_len, SEX, p_pool_all,
+                                         if (SEX) p_pool_s1 else NULL, if (SEX) p_pool_s2 else NULL)
+        cov_val <- if (!SEX) sum(p_raw[exact_1cm_pos]) else NA_real_
+      } else {
+        p_age <- deconvolve_ialk_vec(p_raw, max_raw_len, SEX, G_all_pt, G_s_pt,
+                                     max_iter = ialk_max_iter, tol = ialk_tol)
+        cov_val <- NA_real_
+      }
+      if (!SEX) {
+        data.table::data.table(
+          YEAR = yr_b, AGE = age_vec, FREQ = p_age,
+          ALK_EXACT_COV = cov_val, ALK_METHOD = alk_borrow
+        )
+      } else {
+        data.table::data.table(
+          YEAR = yr_b, SEX = rep(sexs, each = K_ages), AGE = rep(age_vec, times = 3L),
+          FREQ = p_age, ALK_METHOD = alk_borrow
+        )
+      }
+    })
+    AF1_bor <- data.table::rbindlist(bor_s_rows, use.names = TRUE, fill = TRUE)
+
+    # B2. Multi-Gear Borrowed Years
+    yg_bor <- unique(LF1.1[YEAR %in% borrow_years & FREQ > 0, .(YEAR, GEAR)])
+    data.table::setorder(yg_bor, YEAR, GEAR)
+    if (nrow(yg_bor) > 0L) {
+      bor_g_rows <- lapply(seq_len(nrow(yg_bor)), function(r_i) {
+        yr_b <- yg_bor$YEAR[r_i]
+        gr_b <- yg_bor$GEAR[r_i]
+        sub_lfg <- LF1.1[YEAR == yr_b & GEAR == gr_b & FREQ > 0]
+        p_raw <- lf_slice_to_raw_vec(sub_lfg, SEX)
+
+        if (alk_borrow == "pool") {
+          pg_base <- if (alk_by_gear && !is.null(pool_cnt_g[[gr_b]])) {
+            norm_alk_with_fallback(pool_cnt_g[[gr_b]], p_pool_all)
+          } else {
+            p_pool_all
+          }
+          if (!SEX) {
+            p_age <- project_forward_alk_vec(p_raw, max_raw_len, FALSE, pg_base)
+          } else {
+            if (alk_by_gear && !is.null(pool_cnt_gs[[gr_b]])) {
+              fb1 <- norm_alk_with_fallback(pool_cnt_g[[gr_b]], p_pool_s1)
+              fb2 <- norm_alk_with_fallback(pool_cnt_g[[gr_b]], p_pool_s2)
+              pg1 <- norm_alk_with_fallback(pool_cnt_gs[[gr_b]][[1L]], fb1)
+              pg2 <- norm_alk_with_fallback(pool_cnt_gs[[gr_b]][[2L]], fb2)
+            } else {
+              pg1 <- p_pool_s1
+              pg2 <- p_pool_s2
+            }
+            p_age <- project_forward_alk_vec(p_raw, max_raw_len, TRUE, pg_base, pg1, pg2)
+          }
+        } else {
+          Gg_pt <- if (alk_by_gear && !is.null(pool_cnt_g[[gr_b]])) {
+            counts_to_ialk_G(pool_cnt_g[[gr_b]], S_kern_pt, G_all_pt, 5L)
+          } else {
+            G_all_pt
+          }
+          Ggs_pt <- if (SEX) {
+            if (alk_by_gear && !is.null(pool_cnt_gs[[gr_b]])) {
+              list(
+                counts_to_ialk_G(pool_cnt_gs[[gr_b]][[1L]], S_kern_pt, Gg_pt, 5L),
+                counts_to_ialk_G(pool_cnt_gs[[gr_b]][[2L]], S_kern_pt, Gg_pt, 5L)
+              )
+            } else {
+              G_s_pt
+            }
+          } else NULL
+          p_age <- deconvolve_ialk_vec(p_raw, max_raw_len, SEX, Gg_pt, Ggs_pt,
+                                       max_iter = ialk_max_iter, tol = ialk_tol)
+        }
+
+        if (!SEX) {
+          data.table::data.table(YEAR = yr_b, GEAR = gr_b, AGE = age_vec, FREQ = p_age, ALK_METHOD = alk_borrow)
+        } else {
+          data.table::data.table(
+            YEAR = yr_b, GEAR = gr_b, SEX = rep(sexs, each = K_ages),
+            AGE = rep(age_vec, times = 3L), FREQ = p_age, ALK_METHOD = alk_borrow
+          )
+        }
+      })
+      AF11_bor <- data.table::rbindlist(bor_g_rows, use.names = TRUE, fill = TRUE)
+    }
+  }
+
+  ## ---------------------------------------------------------------------------
+  ## Part 3: Combine Annual + Borrowed Tables & Attach Within-Year Sample Sizes
+  ## ---------------------------------------------------------------------------
+  AF1 <- data.table::rbindlist(list(AF1_ann, AF1_bor), use.names = TRUE, fill = TRUE)
+  AF1.1 <- data.table::rbindlist(list(AF11_ann, AF11_bor), use.names = TRUE, fill = TRUE)
 
   if (!SEX) {
-    matched_exact <- merge(lf_s, alk_y_len, by = c("YEAR", "LENGTH"), allow.cartesian = TRUE)
-    matched_exact[, EXACT_ALK := TRUE]
-    unmatched <- lf_s[!CELL_ID %in% unique(matched_exact$CELL_ID)]
-    matched_fb <- merge(unmatched, alk_y_coarse, by = c("YEAR", "L_COARSE"), allow.cartesian = TRUE)
-    matched_fb[, EXACT_ALK := FALSE]
-    proj_s <- data.table::rbindlist(list(matched_exact, matched_fb), use.names = TRUE, fill = TRUE)
-
-    af_raw <- proj_s[, .(WEIGHT_AGE = sum(FREQ * P_AGE)), by = .(YEAR, AGE = AGE_BIN)]
-    af_raw[, FREQ := WEIGHT_AGE / sum(WEIGHT_AGE), by = .(YEAR)]
-
-    cov_s <- proj_s[, .(ALK_EXACT_COV = sum(FREQ[EXACT_ALK] * P_AGE[EXACT_ALK])), by = .(YEAR)]
     samp_s <- ages[, .(
       NSAMP_AGE   = .N,
       NHAUL_AGE   = data.table::uniqueN(HAUL_UID),
       NVESSEL_AGE = data.table::uniqueN(VESSEL_UID)
     ), by = .(YEAR)]
-
-    grid_s <- data.table::CJ(YEAR = sort(unique(af_raw$YEAR)), AGE = age_vec)
-    AF1 <- merge(grid_s, af_raw[, .(YEAR, AGE, FREQ)], by = c("YEAR", "AGE"), all.x = TRUE)
-    AF1[is.na(FREQ), FREQ := 0]
-    AF1 <- merge(AF1, samp_s, by = "YEAR", all.x = TRUE)
-    AF1 <- merge(AF1, cov_s, by = "YEAR", all.x = TRUE)
-    data.table::setorder(AF1, YEAR, AGE)
-  } else {
-    sexs <- c("1", "2", "3")
-    m1 <- merge(lf_s, alk_ys_len, by = c("YEAR", "SEX", "LENGTH"), allow.cartesian = TRUE)
-    m1[, EXACT_ALK := TRUE]
-    rem1 <- lf_s[!CELL_ID %in% unique(m1$CELL_ID)]
-    m2 <- merge(rem1, alk_y_len, by = c("YEAR", "LENGTH"), allow.cartesian = TRUE)
-    m2[, EXACT_ALK := TRUE]
-    rem2 <- rem1[!CELL_ID %in% unique(m2$CELL_ID)]
-    m3 <- merge(rem2, alk_y_coarse, by = c("YEAR", "L_COARSE"), allow.cartesian = TRUE)
-    m3[, EXACT_ALK := FALSE]
-    proj_s <- data.table::rbindlist(list(m1, m2, m3), use.names = TRUE, fill = TRUE)
-
-    af_raw <- proj_s[, .(WEIGHT_AGE = sum(FREQ * P_AGE)), by = .(YEAR, SEX, AGE = AGE_BIN)]
-    af_raw[, FREQ := WEIGHT_AGE / sum(WEIGHT_AGE), by = .(YEAR)]
-
-    samp_s <- ages[, .(
-      NSAMP_AGE   = .N,
-      NHAUL_AGE   = data.table::uniqueN(HAUL_UID),
-      NVESSEL_AGE = data.table::uniqueN(VESSEL_UID)
-    ), by = .(YEAR, SEX)]
-    af_years <- sort(unique(af_raw$YEAR))
-    grid_s <- data.table::CJ(YEAR = af_years, SEX = sexs, AGE = age_vec)
-    AF1 <- merge(grid_s, af_raw[, .(YEAR, SEX, AGE, FREQ)], by = c("YEAR", "SEX", "AGE"), all.x = TRUE)
-    AF1[is.na(FREQ), FREQ := 0]
-    AF1 <- merge(AF1, samp_s, by = c("YEAR", "SEX"), all.x = TRUE)
-    AF1[is.na(NSAMP_AGE), `:=`(NSAMP_AGE = 0L, NHAUL_AGE = 0L, NVESSEL_AGE = 0L)]
-    data.table::setorder(AF1, YEAR, SEX, AGE)
-  }
-
-  ## --- B. Multi-Gear Catch-at-Age ---
-  lf_g <- data.table::copy(LF1.1[YEAR %in% aged_years & FREQ > 0])
-  lf_g[, `:=`(CELL_ID = .I, L_COARSE = floor(LENGTH / bw) * bw)]
-
-  if (!SEX) {
-    if (alk_by_gear) {
-      g1 <- merge(lf_g, alk_yg_len, by = c("YEAR", "GEAR", "LENGTH"), allow.cartesian = TRUE)
-      g1[, EXACT_ALK := TRUE]
-      grem1 <- lf_g[!CELL_ID %in% unique(g1$CELL_ID)]
-    } else {
-      g1 <- data.table::data.table()
-      grem1 <- lf_g
+    if (nrow(AF1) > 0L) {
+      AF1 <- merge(AF1, samp_s, by = "YEAR", all.x = TRUE)
+      AF1[is.na(NSAMP_AGE), `:=`(NSAMP_AGE = 0L, NHAUL_AGE = 0L, NVESSEL_AGE = 0L)]
+      data.table::setcolorder(AF1, c("YEAR", "AGE", "FREQ", "NSAMP_AGE", "NHAUL_AGE", "NVESSEL_AGE", "ALK_EXACT_COV", "ALK_METHOD"))
+      data.table::setorder(AF1, YEAR, AGE)
     }
-    g2 <- merge(grem1, alk_y_len, by = c("YEAR", "LENGTH"), allow.cartesian = TRUE)
-    g2[, EXACT_ALK := !alk_by_gear]
-    grem2 <- grem1[!CELL_ID %in% unique(g2$CELL_ID)]
-    g3 <- merge(grem2, alk_y_coarse, by = c("YEAR", "L_COARSE"), allow.cartesian = TRUE)
-    g3[, EXACT_ALK := FALSE]
-    proj_g <- data.table::rbindlist(list(g1, g2, g3), use.names = TRUE, fill = TRUE)
-
-    af_g_raw <- proj_g[, .(WEIGHT_AGE = sum(FREQ * P_AGE)), by = .(YEAR, GEAR, AGE = AGE_BIN)]
-    af_g_raw[, FREQ := WEIGHT_AGE / sum(WEIGHT_AGE), by = .(YEAR, GEAR)]
 
     samp_g <- ages[, .(
       NSAMP_AGE   = .N,
       NHAUL_AGE   = data.table::uniqueN(HAUL_UID),
       NVESSEL_AGE = data.table::uniqueN(VESSEL_UID)
     ), by = .(YEAR, GEAR)]
-    yg_aged <- unique(af_g_raw[, .(YEAR, GEAR)])
-    grid_g <- yg_aged[, .(AGE = age_vec), by = .(YEAR, GEAR)]
-    AF1.1 <- merge(grid_g, af_g_raw[, .(YEAR, GEAR, AGE, FREQ)], by = c("YEAR", "GEAR", "AGE"), all.x = TRUE)
-    AF1.1[is.na(FREQ), FREQ := 0]
-    AF1.1 <- merge(AF1.1, samp_g, by = c("YEAR", "GEAR"), all.x = TRUE)
-    AF1.1[is.na(NSAMP_AGE), `:=`(NSAMP_AGE = 0L, NHAUL_AGE = 0L, NVESSEL_AGE = 0L)]
-    data.table::setorder(AF1.1, YEAR, GEAR, AGE)
-  } else {
-    sexs <- c("1", "2", "3")
-    if (alk_by_gear) {
-      g1 <- merge(lf_g, alk_ygs_len, by = c("YEAR", "GEAR", "SEX", "LENGTH"), allow.cartesian = TRUE)
-      grem1 <- lf_g[!CELL_ID %in% unique(g1$CELL_ID)]
-      g2 <- merge(grem1, alk_yg_len, by = c("YEAR", "GEAR", "LENGTH"), allow.cartesian = TRUE)
-      grem2 <- grem1[!CELL_ID %in% unique(g2$CELL_ID)]
-    } else {
-      g1 <- data.table::data.table()
-      g2 <- data.table::data.table()
-      grem2 <- lf_g
+    if (nrow(AF1.1) > 0L) {
+      AF1.1 <- merge(AF1.1, samp_g, by = c("YEAR", "GEAR"), all.x = TRUE)
+      AF1.1[is.na(NSAMP_AGE), `:=`(NSAMP_AGE = 0L, NHAUL_AGE = 0L, NVESSEL_AGE = 0L)]
+      data.table::setcolorder(AF1.1, c("YEAR", "GEAR", "AGE", "FREQ", "NSAMP_AGE", "NHAUL_AGE", "NVESSEL_AGE", "ALK_METHOD"))
+      data.table::setorder(AF1.1, YEAR, GEAR, AGE)
     }
-    g3 <- merge(grem2, alk_ys_len, by = c("YEAR", "SEX", "LENGTH"), allow.cartesian = TRUE)
-    grem3 <- grem2[!CELL_ID %in% unique(g3$CELL_ID)]
-    g4 <- merge(grem3, alk_y_len, by = c("YEAR", "LENGTH"), allow.cartesian = TRUE)
-    grem4 <- grem3[!CELL_ID %in% unique(g4$CELL_ID)]
-    g5 <- merge(grem4, alk_y_coarse, by = c("YEAR", "L_COARSE"), allow.cartesian = TRUE)
-    proj_g <- data.table::rbindlist(list(g1, g2, g3, g4, g5), use.names = TRUE, fill = TRUE)
-
-    af_g_raw <- proj_g[, .(WEIGHT_AGE = sum(FREQ * P_AGE)), by = .(YEAR, GEAR, SEX, AGE = AGE_BIN)]
-    af_g_raw[, FREQ := WEIGHT_AGE / sum(WEIGHT_AGE), by = .(YEAR, GEAR)]
+  } else {
+    samp_s <- ages[, .(
+      NSAMP_AGE   = .N,
+      NHAUL_AGE   = data.table::uniqueN(HAUL_UID),
+      NVESSEL_AGE = data.table::uniqueN(VESSEL_UID)
+    ), by = .(YEAR, SEX)]
+    if (nrow(AF1) > 0L) {
+      AF1 <- merge(AF1, samp_s, by = c("YEAR", "SEX"), all.x = TRUE)
+      AF1[is.na(NSAMP_AGE), `:=`(NSAMP_AGE = 0L, NHAUL_AGE = 0L, NVESSEL_AGE = 0L)]
+      data.table::setcolorder(AF1, c("YEAR", "SEX", "AGE", "FREQ", "NSAMP_AGE", "NHAUL_AGE", "NVESSEL_AGE", "ALK_METHOD"))
+      data.table::setorder(AF1, YEAR, SEX, AGE)
+    }
 
     samp_g <- ages[, .(
       NSAMP_AGE   = .N,
       NHAUL_AGE   = data.table::uniqueN(HAUL_UID),
       NVESSEL_AGE = data.table::uniqueN(VESSEL_UID)
     ), by = .(YEAR, GEAR, SEX)]
-    yg_aged <- unique(af_g_raw[, .(YEAR, GEAR)])
-    grid_g <- yg_aged[, data.table::CJ(SEX = sexs, AGE = age_vec), by = .(YEAR, GEAR)]
-    AF1.1 <- merge(grid_g, af_g_raw[, .(YEAR, GEAR, SEX, AGE, FREQ)],
-                   by = c("YEAR", "GEAR", "SEX", "AGE"), all.x = TRUE)
-    AF1.1[is.na(FREQ), FREQ := 0]
-    AF1.1 <- merge(AF1.1, samp_g, by = c("YEAR", "GEAR", "SEX"), all.x = TRUE)
-    AF1.1[is.na(NSAMP_AGE), `:=`(NSAMP_AGE = 0L, NHAUL_AGE = 0L, NVESSEL_AGE = 0L)]
-    data.table::setorder(AF1.1, YEAR, GEAR, SEX, AGE)
+    if (nrow(AF1.1) > 0L) {
+      AF1.1 <- merge(AF1.1, samp_g, by = c("YEAR", "GEAR", "SEX"), all.x = TRUE)
+      AF1.1[is.na(NSAMP_AGE), `:=`(NSAMP_AGE = 0L, NHAUL_AGE = 0L, NVESSEL_AGE = 0L)]
+      data.table::setcolorder(AF1.1, c("YEAR", "GEAR", "SEX", "AGE", "FREQ", "NSAMP_AGE", "NHAUL_AGE", "NVESSEL_AGE", "ALK_METHOD"))
+      data.table::setorder(AF1.1, YEAR, GEAR, SEX, AGE)
+    }
   }
 
   list(age_single = AF1, age_by_gear = AF1.1)
 }
 
-#' Pull and Compute Catch-Weighted Fishery Length and Age Compositions
+#' Pull and Harmonize Raw Fishery Length, Catch, and Age Tables from Oracle
 #'
-#' Queries AFSC (`NORPAC` / `OBSINT`) and AKFIN (`COUNCIL`) Oracle databases to
-#' construct catch-representative domestic + foreign fishery length compositions,
-#' optional hierarchical Age-Length Key (ALK) marginal age compositions, and
-#' 3-stage hierarchical bootstrap Input Sample Sizes (`BootESS`) for single-fleet
-#' and multi-gear (`TRW`, `HAL`, `POT`) Stock Synthesis assessment models.
+#' Executes the optimized SQL queries against AFSC (`NORPAC` / `OBSINT`) and
+#' AKFIN (`COUNCIL`) once and returns a reusable `fma_raw_data` object that can
+#' be passed to [FMA_ISS()] via `raw_data` to evaluate alternative length bins,
+#' `min_lengths`, `SEX`, `alk_borrow`, or `boot_n` settings without re-querying
+#' Oracle over VPN.
 #'
-#' @param species Numeric or character observer species code(s) (e.g., `202` for
-#'   Pacific cod). If `NULL`, looks up `fsh_sp_str` in the calling environment.
-#' @param species_catch Character AKFIN Catch Accounting species group code
-#'   (e.g., `"PCOD"`). If `NULL`, looks up `fsh_sp_label` in the calling environment.
-#' @param for_species_catch Character Foreign Blend species name (e.g.,
-#'   `"PACIFIC COD"`). If `NULL`, looks up `for_sp_label` in the calling environment.
-#' @param sp_area Character FMP subarea: `"BS"`, `"AI"`, or `"GOA"`. If `NULL`,
-#'   looks up `fsh_sp_area` in the calling environment.
-#' @param ly Integer terminal assessment year (`YEAR <= ly`). If `NULL`, looks up
-#'   `final_year` in the calling environment.
-#' @param PORT Logical; if `TRUE` (default), combines at-sea and shoreside port
-#'   observer data across Eras A--D; if `FALSE`, restricts both length and age
-#'   data to at-sea hauls.
-#' @inheritParams compute_catch_compositions
-#' @param afsc_con Active `DBIConnection` to the AFSC Oracle database (e.g., from
-#'   [fma_connect_afsc()]). If `NULL`, looks up `afsc` in the calling environment.
-#' @param akfin_con Active `DBIConnection` to the AKFIN Oracle database (e.g., from
-#'   [fma_connect_akfin()]). If `NULL`, looks up `akfin` in the calling environment.
-#' @param sql_dir Optional directory path overriding bundled `inst/sql/` queries.
-#'
-#' @inherit compute_catch_compositions return references
+#' @inheritParams FMA_ISS
+#' @return A named list (`class = "fma_raw_data"`) containing `all_length_dt`,
+#'   `catch_dt`, `avwt_tables`, `age_dt`, and `species`.
 #' @export
-#' @examples
-#' \dontrun{
-#' Sys.setenv(FMA_DATA_MODE = "confidential")
-#' afsc  <- fma_connect_afsc()
-#' akfin <- fma_connect_akfin()
-#'
-#' comp <- FMA_ISS(
-#'   species           = 202,
-#'   species_catch     = "PCOD",
-#'   for_species_catch = "PACIFIC COD",
-#'   sp_area           = "BS",
-#'   ly                = 2024,
-#'   SEX               = FALSE,
-#'   PORT              = TRUE,
-#'   min_lengths       = 10L,
-#'   len_bins          = seq(0.5, 119.5, 1),
-#'   AGE               = TRUE,
-#'   min_age           = 0L,
-#'   max_age           = 20L,
-#'   boot_ess          = TRUE,
-#'   boot_n            = 500L,
-#'   boot_seed         = 2024L,
-#'   afsc_con          = afsc,
-#'   akfin_con         = akfin
-#' )
-#' DBI::dbDisconnect(afsc)
-#' DBI::dbDisconnect(akfin)
-#' }
-FMA_ISS <- function(
+fma_pull_data <- function(
   species           = NULL,
   species_catch     = NULL,
   for_species_catch = NULL,
   sp_area           = NULL,
   ly                = NULL,
-  SEX               = TRUE,
   PORT              = TRUE,
-  min_lengths       = 30L,
-  len_bins          = NULL,
   AGE               = FALSE,
-  min_age           = 0L,
-  max_age           = 20L,
-  alk_by_gear       = TRUE,
-  boot_ess          = TRUE,
-  boot_n            = 500L,
-  boot_seed         = NULL,
-  default_deff      = 3.0,
   afsc_con          = NULL,
   akfin_con         = NULL,
   sql_dir           = NULL
@@ -1619,6 +2274,7 @@ FMA_ISS <- function(
     )
   }
 
+  ly_int <- as.integer(ly)
   region <- switch(
     sp_area,
     "AI"  = "BETWEEN 540 AND 544",
@@ -1629,25 +2285,41 @@ FMA_ISS <- function(
 
   run_dt <- function(con, lines) {
     dt <- data.table::as.data.table(sql_run(con, lines))
-    data.table::setnames(dt, toupper(names(dt)))
+    if (ncol(dt) > 0L) data.table::setnames(dt, toupper(names(dt)))
     dt
   }
 
-  ## 1. At-sea Domestic + Foreign Observer Length & Species Composition
-  lfreq <- readLines(resolve_sql_path("dom_length.sql", sql_dir))
-  lfreq <- sql_filter(sql_precode = "IN", x = species, sql_code = lfreq, flag = "-- insert species")
-  lfreq <- sql_add(x = region, sql_code = lfreq, flag = "-- insert region")
-  Dspcomp <- run_dt(akfin_con, lfreq)[EXTRAPOLATED_WEIGHT > 0 & NUMB > 0]
-  Dspcomp[, `:=`(SOURCE = "DOMESTIC", YEAR = as.integer(YEAR), MONTH = as.integer(MONTH))]
+  std_cols <- c("SPECIES", "YEAR", "GEAR", "AREA2", "AREA", "MONTH", "QUARTER",
+                "CRUISE", "VES_AKR_ADFG", "VESSEL_UID", "HAUL_JOIN", "SEX", "LENGTH",
+                "SUM_FREQUENCY", "EXTRAPOLATED_WEIGHT", "NUMB", "SOURCE")
 
-  Flfreq <- readLines(resolve_sql_path("for_length.sql", sql_dir))
+  ## 1. At-sea Domestic + Foreign Observer Length & Species Composition
+  Dspcomp <- data.table::data.table()
+  if (ly_int >= 1990L) {
+    lfreq <- readLines(resolve_sql_path("dom_length.sql", sql_dir), warn = FALSE)
+    lfreq <- sql_filter(sql_precode = "IN", x = species, sql_code = lfreq, flag = "-- insert species")
+    lfreq <- sql_add(x = region, sql_code = lfreq, flag = "-- insert region")
+    lfreq <- sql_add(x = sprintf("< TO_DATE('%d-01-01', 'YYYY-MM-DD')", ly_int + 1L),
+                     sql_code = lfreq, flag = "-- insert max_haul_date")
+    Dspcomp <- run_dt(akfin_con, lfreq)
+    if (nrow(Dspcomp) > 0L) {
+      Dspcomp <- Dspcomp[EXTRAPOLATED_WEIGHT > 0 & NUMB > 0]
+      Dspcomp[, `:=`(SOURCE = "DOMESTIC", YEAR = as.integer(YEAR), MONTH = as.integer(MONTH))]
+    }
+  }
+
+  Flfreq <- readLines(resolve_sql_path("for_length.sql", sql_dir), warn = FALSE)
   Flfreq <- sql_filter(sql_precode = "IN", x = species, sql_code = Flfreq, flag = "-- insert species")
   Flfreq <- sql_add(x = region, sql_code = Flfreq, flag = "-- insert region")
-  Fspcomp <- run_dt(afsc_con, Flfreq)[EXTRAPOLATED_WEIGHT > 0 & NUMB > 0]
-  Fspcomp[, `:=`(SOURCE = "FOREIGN", YEAR = as.integer(YEAR), MONTH = as.integer(MONTH))]
+  Flfreq <- sql_add(x = sprintf("<= %d", ly_int), sql_code = Flfreq, flag = "-- insert max_for_year")
+  Fspcomp <- run_dt(afsc_con, Flfreq)
+  if (nrow(Fspcomp) > 0L) {
+    Fspcomp <- Fspcomp[EXTRAPOLATED_WEIGHT > 0 & NUMB > 0]
+    Fspcomp[, `:=`(SOURCE = "FOREIGN", YEAR = as.integer(YEAR), MONTH = as.integer(MONTH))]
+  }
 
   Tspcomp <- data.table::rbindlist(list(Fspcomp, Dspcomp), use.names = TRUE, fill = TRUE)
-  Tspcomp <- Tspcomp[YEAR <= as.integer(ly)]
+  Tspcomp <- Tspcomp[YEAR <= ly_int]
   Tspcomp[, `:=`(
     AREA    = as.numeric(AREA),
     QUARTER = (MONTH - 1L) %/% 3L + 1L
@@ -1661,162 +2333,183 @@ FMA_ISS <- function(
                         as.character(PERMIT))
   )]
 
-  std_cols <- c("SPECIES", "YEAR", "GEAR", "AREA2", "AREA", "MONTH", "QUARTER",
-                "CRUISE", "VES_AKR_ADFG", "VESSEL_UID", "HAUL_JOIN", "SEX", "LENGTH",
-                "SUM_FREQUENCY", "EXTRAPOLATED_WEIGHT", "NUMB", "SOURCE")
   OBS_DATA <- Tspcomp[, std_cols, with = FALSE]
-
   avwt_tables <- build_avewt_hierarchy(Tspcomp)
 
   ## 2. Port Observer Length Data across the 4 Historical Reporting Eras
   if (PORT) {
-    # Era A (1990-1998): Port species comp available directly
-    PAlfreq <- readLines(resolve_sql_path("dom_length_port_A.sql", sql_dir))
+    port_parts <- list(OBS_DATA)
+
+    # Era A (<= 1998)
+    PAlfreq <- readLines(resolve_sql_path("dom_length_port_A.sql", sql_dir), warn = FALSE)
     PAlfreq <- sql_filter(sql_precode = "IN", x = species, sql_code = PAlfreq, flag = "-- insert species")
     PAlfreq <- sql_add(x = region, sql_code = PAlfreq, flag = "-- insert region")
-    PAD <- run_dt(afsc_con, PAlfreq)[!is.na(EXTRAPOLATED_WEIGHT) & EXTRAPOLATED_WEIGHT > 0 & !is.na(GEAR)]
-    PAD[, `:=`(YEAR = as.integer(YEAR), MONTH = as.integer(MONTH), AREA = as.numeric(AREA))]
-    PAD <- PAD[YEAR <= 1998L & YEAR <= as.integer(ly)]
-    PAD[, `:=`(QUARTER = (MONTH - 1L) %/% 3L + 1L, AREA2 = trunc(AREA / 10) * 10)]
-    PAD[AREA2 == 500, AREA2 := 510]
-    assign_avewt_inplace(PAD, avwt_tables)
-    PAD[, `:=`(
-      NUMB       = EXTRAPOLATED_WEIGHT / AVEWT,
-      SOURCE     = "PORT_A",
-      VESSEL_UID = paste0("PORT_A_V_", data.table::fifelse(!is.na(VES_AKR_ADFG), as.character(VES_AKR_ADFG), as.character(PERMIT)))
-    )]
-    PORTAL <- PAD[, std_cols, with = FALSE]
-
-    # Pull Fish Tickets once for Era B (1999-2007) and Era D (2008-2010), collapsed to 1 row per ticket
-    PBftckt <- readLines(resolve_sql_path("fish_ticket.sql", sql_dir))
-    PBftckt <- sql_filter(sql_precode = "IN", x = species_catch, sql_code = PBftckt, flag = "-- insert species")
-    FT_RAW <- run_dt(akfin_con, PBftckt)
-    FT_RAW[, `:=`(
-      DELIVERING_VESSEL = as.numeric(DELIVERING_VESSEL),
-      DELIVERY_DATE     = as.character(as.Date(as.character(DELIVERY_DATE), format = "%Y%m%d"))
-    )]
-    FT_BY_TICKET <- FT_RAW[, .(
-      TONS_LANDED       = sum(TONS, na.rm = TRUE),
-      DELIVERY_DATE     = DELIVERY_DATE[[1L]],
-      DELIVERING_VESSEL = DELIVERING_VESSEL[[1L]]
-    ), by = .(FISH_TICKET_NO)]
-    FT_BY_VES_DATE <- FT_RAW[!is.na(DELIVERING_VESSEL) & !is.na(DELIVERY_DATE), .(
-      TONS_LANDED = sum(TONS, na.rm = TRUE)
-    ), by = .(DELIVERING_VESSEL, DELIVERY_DATE)]
-
-    # Era B (1999-2007): Fish ticket number match + 7-day rolling fallback
-    PBlfreq <- readLines(resolve_sql_path("dom_length_port_B.sql", sql_dir))
-    PBlfreq <- sql_filter(sql_precode = "IN", x = species, sql_code = PBlfreq, flag = "-- insert species")
-    PBlfreq <- sql_add(x = region, sql_code = PBlfreq, flag = "-- insert region")
-    PBL <- run_dt(afsc_con, PBlfreq)
-    PBL[, `:=`(
-      YEAR              = as.integer(YEAR),
-      AREA              = as.numeric(AREA),
-      DELIVERING_VESSEL = as.numeric(DELIVERING_VESSEL),
-      DELIVERY_DATE     = as.character(as.Date(DELIVERY_DATE))
-    )]
-    PBL <- PBL[YEAR >= 1999L & YEAR <= 2007L & YEAR <= as.integer(ly)]
-    PBL[FT_BY_TICKET, on = "FISH_TICKET_NO", TONS_LANDED := i.TONS_LANDED]
-
-    pbl_exact <- PBL[!is.na(TONS_LANDED)]
-    pbl_miss  <- PBL[is.na(TONS_LANDED)][, TONS_LANDED := NULL]
-    if (nrow(pbl_miss) > 0L) {
-      pbl_fuzzy <- fuzzy_dates_dt(pbl_miss, FT_BY_VES_DATE, ndays = 7L)[!is.na(TONS_LANDED)]
-      pbl_fuzzy[, date_diff := NULL]
-      PBCOMB <- data.table::rbindlist(list(pbl_exact, pbl_fuzzy), use.names = TRUE, fill = TRUE)
-    } else {
-      PBCOMB <- pbl_exact
+    PAlfreq <- sql_add(x = sprintf("<= %d", min(1998L, ly_int)), sql_code = PAlfreq, flag = "-- insert max_pa_year")
+    PAD <- run_dt(afsc_con, PAlfreq)
+    if (nrow(PAD) > 0L) {
+      PAD <- PAD[!is.na(EXTRAPOLATED_WEIGHT) & EXTRAPOLATED_WEIGHT > 0 & !is.na(GEAR)]
+      if (nrow(PAD) > 0L) {
+        PAD[, `:=`(YEAR = as.integer(YEAR), MONTH = as.integer(MONTH), AREA = as.numeric(AREA))]
+        PAD <- PAD[YEAR <= 1998L & YEAR <= ly_int]
+        PAD[, `:=`(QUARTER = (MONTH - 1L) %/% 3L + 1L, AREA2 = trunc(AREA / 10) * 10)]
+        PAD[AREA2 == 500, AREA2 := 510]
+        assign_avewt_inplace(PAD, avwt_tables)
+        PAD[, `:=`(
+          NUMB       = EXTRAPOLATED_WEIGHT / AVEWT,
+          SOURCE     = "PORT_A",
+          VESSEL_UID = paste0("PORT_A_V_", data.table::fifelse(!is.na(VES_AKR_ADFG), as.character(VES_AKR_ADFG), as.character(PERMIT)))
+        )]
+        port_parts[[length(port_parts) + 1L]] <- PAD[, std_cols, with = FALSE]
+      }
     }
-    PBCOMB[, `:=`(
-      MONTH   = as.integer(lubridate::month(as.Date(DELIVERY_DATE))),
-      AREA2   = trunc(AREA / 10) * 10
-    )]
-    PBCOMB[, QUARTER := (MONTH - 1L) %/% 3L + 1L]
-    PBCOMB[AREA2 == 500, AREA2 := 510]
-    assign_avewt_inplace(PBCOMB, avwt_tables)
-    PBCOMB[, `:=`(
-      EXTRAPOLATED_WEIGHT = TONS_LANDED * 1000,
-      NUMB                = (TONS_LANDED * 1000) / AVEWT,
-      VES_AKR_ADFG        = DELIVERING_VESSEL,
-      SOURCE              = "PORT_B",
-      VESSEL_UID          = paste0("PORT_B_V_", data.table::fifelse(!is.na(DELIVERING_VESSEL), as.character(DELIVERING_VESSEL), as.character(VESSEL)))
-    )]
-    PORTBL <- PBCOMB[, std_cols, with = FALSE]
 
-    # Era D (2008-2010): 7-day rolling vessel-date match
-    PDlfreq <- readLines(resolve_sql_path("dom_length_port_D.sql", sql_dir))
-    PDlfreq <- sql_filter(sql_precode = "IN", x = species, sql_code = PDlfreq, flag = "-- insert species")
-    PDlfreq <- sql_add(x = region, sql_code = PDlfreq, flag = "-- insert region")
-    PDL <- run_dt(afsc_con, PDlfreq)
-    PDL[, `:=`(
-      YEAR              = as.integer(YEAR),
-      AREA              = as.numeric(AREA),
-      DELIVERING_VESSEL = as.numeric(DELIVERING_VESSEL),
-      DELIVERY_DATE     = as.character(as.Date(DELIVERY_DATE))
-    )]
-    PDL <- PDL[YEAR >= 2008L & YEAR <= 2010L & YEAR <= as.integer(ly)]
-    PDCOMB <- fuzzy_dates_dt(PDL, FT_BY_VES_DATE, ndays = 7L)[!is.na(TONS_LANDED)]
-    PDCOMB[, `:=`(
-      MONTH = as.integer(lubridate::month(as.Date(DELIVERY_DATE))),
-      AREA2 = trunc(AREA / 10) * 10
-    )]
-    PDCOMB[, QUARTER := (MONTH - 1L) %/% 3L + 1L]
-    PDCOMB[AREA2 == 500, AREA2 := 510]
-    assign_avewt_inplace(PDCOMB, avwt_tables)
-    PDCOMB[, `:=`(
-      EXTRAPOLATED_WEIGHT = TONS_LANDED * 1000,
-      NUMB                = (TONS_LANDED * 1000) / AVEWT,
-      VES_AKR_ADFG        = DELIVERING_VESSEL,
-      SOURCE              = "PORT_D",
-      VESSEL_UID          = paste0("PORT_D_V_", data.table::fifelse(!is.na(DELIVERING_VESSEL), as.character(DELIVERING_VESSEL), as.character(PERMIT)))
-    )]
-    PORTDL <- PDCOMB[, std_cols, with = FALSE]
+    # Fish Tickets (1999-2010 only, pre-collapsed in Oracle)
+    if (ly_int >= 1999L) {
+      PBftckt <- readLines(resolve_sql_path("fish_ticket.sql", sql_dir), warn = FALSE)
+      PBftckt <- sql_filter(sql_precode = "IN", x = species_catch, sql_code = PBftckt, flag = "-- insert species")
+      PBftckt <- sql_add(x = sprintf("<= %d", min(2010L, ly_int)), sql_code = PBftckt, flag = "-- insert max_ft_year")
+      FT_RAW <- run_dt(akfin_con, PBftckt)
 
-    # Era C (2011-present): Linked via LANDING_REPORT_ID, using true delivering `VESSEL`
-    PClfreq <- readLines(resolve_sql_path("dom_length_port_C.sql", sql_dir))
-    PClfreq <- sql_filter(sql_precode = "IN", x = species, sql_code = PClfreq, flag = "-- insert species")
-    PClfreq <- sql_filter(sql_precode = "IN", x = species_catch, sql_code = PClfreq, flag = "-- insert catch_species")
-    PClfreq <- sql_add(x = region, sql_code = PClfreq, flag = "-- insert region")
-    PCD <- run_dt(afsc_con, PClfreq)[!is.na(TONS_LANDED) & TONS_LANDED > 0]
-    PCD[, `:=`(YEAR = as.integer(YEAR), MONTH = as.integer(MONTH), AREA = as.numeric(AREA))]
-    PCD <- PCD[YEAR >= 2011L & YEAR <= as.integer(ly)]
-    pcd_by <- intersect(
-      c("SPECIES", "YEAR", "GEAR", "AREA", "MONTH", "HDAY", "CRUISE", "PERMIT", "VESSEL",
-        "HAUL_JOIN", "LANDING_REPORT_ID", "SEX", "LENGTH"),
-      names(PCD)
-    )
-    PCD <- PCD[, .(
-      TONS_LANDED   = max(TONS_LANDED),
-      SUM_FREQUENCY = sum(SUM_FREQUENCY)
-    ), by = pcd_by]
-    PCD[, `:=`(QUARTER = (MONTH - 1L) %/% 3L + 1L, AREA2 = trunc(AREA / 10) * 10)]
-    PCD[AREA2 == 500, AREA2 := 510]
-    assign_avewt_inplace(PCD, avwt_tables)
-    has_vessel_col <- "VESSEL" %in% names(PCD)
-    PCD[, `:=`(
-      EXTRAPOLATED_WEIGHT = TONS_LANDED * 1000,
-      NUMB                = (TONS_LANDED * 1000) / AVEWT,
-      VES_AKR_ADFG        = if (has_vessel_col) data.table::fifelse(!is.na(VESSEL), VESSEL, PERMIT) else PERMIT,
-      SOURCE              = "PORT_C",
-      VESSEL_UID          = paste0(
-        "PORT_C_V_",
-        if (has_vessel_col) {
-          data.table::fifelse(!is.na(VESSEL) & nzchar(as.character(VESSEL)), as.character(VESSEL), as.character(PERMIT))
-        } else {
-          as.character(PERMIT)
+      if (nrow(FT_RAW) > 0L) {
+        FT_RAW[, `:=`(
+          DELIVERING_VESSEL = as.numeric(DELIVERING_VESSEL),
+          DELIVERY_DATE     = as.character(as.Date(as.character(DELIVERY_DATE), format = "%Y%m%d"))
+        )]
+        FT_BY_TICKET <- FT_RAW[, .(
+          TONS_LANDED       = sum(TONS, na.rm = TRUE),
+          DELIVERY_DATE     = DELIVERY_DATE[[1L]],
+          DELIVERING_VESSEL = DELIVERING_VESSEL[[1L]]
+        ), by = .(FISH_TICKET_NO)]
+        FT_BY_VES_DATE <- FT_RAW[!is.na(DELIVERING_VESSEL) & !is.na(DELIVERY_DATE), .(
+          TONS_LANDED = sum(TONS, na.rm = TRUE)
+        ), by = .(DELIVERING_VESSEL, DELIVERY_DATE)]
+
+        # Era B (1999-2007)
+        PBlfreq <- readLines(resolve_sql_path("dom_length_port_B.sql", sql_dir), warn = FALSE)
+        PBlfreq <- sql_filter(sql_precode = "IN", x = species, sql_code = PBlfreq, flag = "-- insert species")
+        PBlfreq <- sql_add(x = region, sql_code = PBlfreq, flag = "-- insert region")
+        PBlfreq <- sql_add(x = sprintf("<= %d", min(2007L, ly_int)), sql_code = PBlfreq, flag = "-- insert max_pb_year")
+        PBL <- run_dt(afsc_con, PBlfreq)
+        if (nrow(PBL) > 0L) {
+          PBL[, `:=`(
+            YEAR              = as.integer(YEAR),
+            AREA              = as.numeric(AREA),
+            DELIVERING_VESSEL = as.numeric(DELIVERING_VESSEL),
+            DELIVERY_DATE     = as.character(as.Date(DELIVERY_DATE))
+          )]
+          PBL <- PBL[YEAR >= 1999L & YEAR <= 2007L & YEAR <= ly_int]
+          PBL[FT_BY_TICKET, on = "FISH_TICKET_NO", TONS_LANDED := i.TONS_LANDED]
+
+          pbl_exact <- PBL[!is.na(TONS_LANDED)]
+          pbl_miss  <- PBL[is.na(TONS_LANDED)][, TONS_LANDED := NULL]
+          if (nrow(pbl_miss) > 0L) {
+            pbl_fuzzy <- fuzzy_dates_dt(pbl_miss, FT_BY_VES_DATE, ndays = 7L)[!is.na(TONS_LANDED)]
+            pbl_fuzzy[, date_diff := NULL]
+            PBCOMB <- data.table::rbindlist(list(pbl_exact, pbl_fuzzy), use.names = TRUE, fill = TRUE)
+          } else {
+            PBCOMB <- pbl_exact
+          }
+          if (nrow(PBCOMB) > 0L) {
+            PBCOMB[, `:=`(
+              MONTH   = as.integer(lubridate::month(as.Date(DELIVERY_DATE))),
+              AREA2   = trunc(AREA / 10) * 10
+            )]
+            PBCOMB[, QUARTER := (MONTH - 1L) %/% 3L + 1L]
+            PBCOMB[AREA2 == 500, AREA2 := 510]
+            assign_avewt_inplace(PBCOMB, avwt_tables)
+            PBCOMB[, `:=`(
+              EXTRAPOLATED_WEIGHT = TONS_LANDED * 1000,
+              NUMB                = (TONS_LANDED * 1000) / AVEWT,
+              VES_AKR_ADFG        = DELIVERING_VESSEL,
+              SOURCE              = "PORT_B",
+              VESSEL_UID          = paste0("PORT_B_V_", data.table::fifelse(!is.na(DELIVERING_VESSEL), as.character(DELIVERING_VESSEL), as.character(VESSEL)))
+            )]
+            port_parts[[length(port_parts) + 1L]] <- PBCOMB[, std_cols, with = FALSE]
+          }
         }
-      )
-    )]
-    PORTCL <- PCD[, std_cols, with = FALSE]
 
-    ALL_DATA <- data.table::rbindlist(list(OBS_DATA, PORTAL, PORTBL, PORTCL, PORTDL), use.names = TRUE, fill = TRUE)
+        # Era D (2008-2010)
+        if (ly_int >= 2008L) {
+          PDlfreq <- readLines(resolve_sql_path("dom_length_port_D.sql", sql_dir), warn = FALSE)
+          PDlfreq <- sql_filter(sql_precode = "IN", x = species, sql_code = PDlfreq, flag = "-- insert species")
+          PDlfreq <- sql_add(x = region, sql_code = PDlfreq, flag = "-- insert region")
+          PDlfreq <- sql_add(x = sprintf("<= %d", min(2010L, ly_int)), sql_code = PDlfreq, flag = "-- insert max_pd_year")
+          PDL <- run_dt(afsc_con, PDlfreq)
+          if (nrow(PDL) > 0L) {
+            PDL[, `:=`(
+              YEAR              = as.integer(YEAR),
+              AREA              = as.numeric(AREA),
+              DELIVERING_VESSEL = as.numeric(DELIVERING_VESSEL),
+              DELIVERY_DATE     = as.character(as.Date(DELIVERY_DATE))
+            )]
+            PDL <- PDL[YEAR >= 2008L & YEAR <= 2010L & YEAR <= ly_int]
+            PDCOMB <- fuzzy_dates_dt(PDL, FT_BY_VES_DATE, ndays = 7L)[!is.na(TONS_LANDED)]
+            if (nrow(PDCOMB) > 0L) {
+              PDCOMB[, `:=`(
+                MONTH = as.integer(lubridate::month(as.Date(DELIVERY_DATE))),
+                AREA2 = trunc(AREA / 10) * 10
+              )]
+              PDCOMB[, QUARTER := (MONTH - 1L) %/% 3L + 1L]
+              PDCOMB[AREA2 == 500, AREA2 := 510]
+              assign_avewt_inplace(PDCOMB, avwt_tables)
+              PDCOMB[, `:=`(
+                EXTRAPOLATED_WEIGHT = TONS_LANDED * 1000,
+                NUMB                = (TONS_LANDED * 1000) / AVEWT,
+                VES_AKR_ADFG        = DELIVERING_VESSEL,
+                SOURCE              = "PORT_D",
+                VESSEL_UID          = paste0("PORT_D_V_", data.table::fifelse(!is.na(DELIVERING_VESSEL), as.character(DELIVERING_VESSEL), as.character(PERMIT)))
+              )]
+              port_parts[[length(port_parts) + 1L]] <- PDCOMB[, std_cols, with = FALSE]
+            }
+          }
+        }
+      }
+    }
+
+    # Era C (2011-present, pre-aggregated in Oracle)
+    if (ly_int >= 2011L) {
+      PClfreq <- readLines(resolve_sql_path("dom_length_port_C.sql", sql_dir), warn = FALSE)
+      PClfreq <- sql_filter(sql_precode = "IN", x = species, sql_code = PClfreq, flag = "-- insert species")
+      PClfreq <- sql_filter(sql_precode = "IN", x = species_catch, sql_code = PClfreq, flag = "-- insert catch_species")
+      PClfreq <- sql_add(x = region, sql_code = PClfreq, flag = "-- insert region")
+      PClfreq <- sql_add(x = sprintf("<= %d", ly_int), sql_code = PClfreq, flag = "-- insert max_pc_year")
+      PCD <- run_dt(afsc_con, PClfreq)
+      if (nrow(PCD) > 0L) {
+        PCD <- PCD[!is.na(TONS_LANDED) & TONS_LANDED > 0]
+        if (nrow(PCD) > 0L) {
+          PCD[, `:=`(YEAR = as.integer(YEAR), MONTH = as.integer(MONTH), AREA = as.numeric(AREA))]
+          PCD <- PCD[YEAR >= 2011L & YEAR <= ly_int]
+          PCD[, `:=`(QUARTER = (MONTH - 1L) %/% 3L + 1L, AREA2 = trunc(AREA / 10) * 10)]
+          PCD[AREA2 == 500, AREA2 := 510]
+          assign_avewt_inplace(PCD, avwt_tables)
+          has_vessel_col <- "VESSEL" %in% names(PCD)
+          PCD[, `:=`(
+            EXTRAPOLATED_WEIGHT = TONS_LANDED * 1000,
+            NUMB                = (TONS_LANDED * 1000) / AVEWT,
+            VES_AKR_ADFG        = if (has_vessel_col) data.table::fifelse(!is.na(VESSEL), VESSEL, PERMIT) else PERMIT,
+            SOURCE              = "PORT_C",
+            VESSEL_UID          = paste0(
+              "PORT_C_V_",
+              if (has_vessel_col) {
+                data.table::fifelse(!is.na(VESSEL) & nzchar(as.character(VESSEL)), as.character(VESSEL), as.character(PERMIT))
+              } else {
+                as.character(PERMIT)
+              }
+            )
+          )]
+          port_parts[[length(port_parts) + 1L]] <- PCD[, std_cols, with = FALSE]
+        }
+      }
+    }
+
+    ALL_DATA <- data.table::rbindlist(port_parts, use.names = TRUE, fill = TRUE)
   } else {
     ALL_DATA <- OBS_DATA
   }
 
   ## 3. Blend / Catch-Accounting Total Fishery Catch (Domestic + Foreign)
-  catch_q <- readLines(resolve_sql_path("dom_catch.sql", sql_dir))
-  catch_q <- sql_filter(sql_precode = "<=", x = ly, sql_code = catch_q, flag = "-- insert year")
+  catch_q <- readLines(resolve_sql_path("dom_catch.sql", sql_dir), warn = FALSE)
+  catch_q <- sql_add(x = sprintf("<= %d", ly_int), sql_code = catch_q, flag = "-- insert year")
   catch_q <- sql_filter(sql_precode = "IN", x = species_catch, sql_code = catch_q, flag = "-- insert species_catch")
   catch_q <- sql_filter(sql_precode = "IN", x = sp_area, sql_code = catch_q, flag = "-- insert subarea")
   CATCH <- run_dt(akfin_con, catch_q)
@@ -1827,51 +2520,177 @@ FMA_ISS <- function(
     "AI"  = "LIKE '%ALEUTIANS%'",
     "GOA" = "IN ('KODIAK','YAKUTAT', 'SHUMAGIN','S.E. ALASKA', 'SHELIKOF STR.','CHIRIKOF')"
   )
-  fcatch_q <- readLines(resolve_sql_path("for_catch.sql", sql_dir))
+  fcatch_q <- readLines(resolve_sql_path("for_catch.sql", sql_dir), warn = FALSE)
   fcatch_q <- sql_filter(sql_precode = "IN", x = for_species_catch, sql_code = fcatch_q, flag = "-- insert species_catch")
   fcatch_q <- sql_add(x = foreign_catch_area, sql_code = fcatch_q, flag = "-- insert subarea")
+  fcatch_q <- sql_add(x = sprintf("<= %d", ly_int), sql_code = fcatch_q, flag = "-- insert max_fc_year")
   FCATCH <- run_dt(afsc_con, fcatch_q)
-  FCATCH[, AREA := as.numeric(AREA)]
-  FCATCH[AREA < 100, AREA := AREA * 10]
+  if (nrow(FCATCH) > 0L) {
+    FCATCH[, AREA := as.numeric(AREA)]
+    FCATCH[AREA < 100, AREA := AREA * 10]
+  }
 
   CATCH_ALL <- data.table::rbindlist(list(FCATCH, CATCH), use.names = TRUE, fill = TRUE)
-  CATCH_ALL <- CATCH_ALL[as.integer(YEAR) <= as.integer(ly)]
+  CATCH_ALL <- CATCH_ALL[as.integer(YEAR) <= ly_int]
 
   ## 4. Optional Observer Fishery Age Pull (Domestic + Foreign)
   AGE_ALL <- NULL
   if (AGE) {
-    dage_q <- readLines(resolve_sql_path("dom_age.sql", sql_dir))
+    dage_q <- readLines(resolve_sql_path("dom_age.sql", sql_dir), warn = FALSE)
     dage_q <- sql_add(x = region, sql_code = dage_q, flag = "-- insert region")
     dage_q <- sql_filter(sql_precode = "IN", x = species, sql_code = dage_q, flag = "-- insert species")
-    DAGE <- run_dt(akfin_con, dage_q)[as.integer(YEAR) <= as.integer(ly)]
-    if (!PORT) {
-      DAGE <- DAGE[!startsWith(as.character(HAUL_JOIN), "P")]
+    dage_q <- sql_add(x = sprintf("<= %d", ly_int), sql_code = dage_q, flag = "-- insert max_age_year")
+    DAGE <- run_dt(akfin_con, dage_q)
+    if (nrow(DAGE) > 0L) {
+      DAGE <- DAGE[as.integer(YEAR) <= ly_int]
+      if (!PORT) DAGE <- DAGE[!startsWith(as.character(HAUL_JOIN), "P")]
     }
 
-    fage_q <- readLines(resolve_sql_path("for_age.sql", sql_dir))
+    fage_q <- readLines(resolve_sql_path("for_age.sql", sql_dir), warn = FALSE)
     fage_q <- sql_add(x = region, sql_code = fage_q, flag = "-- insert region")
     fage_q <- sql_filter(sql_precode = "IN", x = species, sql_code = fage_q, flag = "-- insert species")
-    FAGE <- run_dt(afsc_con, fage_q)[as.integer(YEAR) <= as.integer(ly)]
+    fage_q <- sql_add(x = sprintf("<= %d", ly_int), sql_code = fage_q, flag = "-- insert max_fage_year")
+    FAGE <- run_dt(afsc_con, fage_q)
+    if (nrow(FAGE) > 0L) FAGE <- FAGE[as.integer(YEAR) <= ly_int]
 
     AGE_ALL <- data.table::rbindlist(list(FAGE, DAGE), use.names = TRUE, fill = TRUE)
   }
 
+  structure(
+    list(
+      all_length_dt = ALL_DATA,
+      catch_dt      = CATCH_ALL,
+      avwt_tables   = avwt_tables,
+      age_dt        = AGE_ALL,
+      species       = species
+    ),
+    class = "fma_raw_data"
+  )
+}
+
+#' Pull and Compute Catch-Weighted Fishery Length and Age Compositions
+#'
+#' Queries AFSC (`NORPAC` / `OBSINT`) and AKFIN (`COUNCIL`) Oracle databases (or
+#' reuses a pre-fetched `raw_data` object from [fma_pull_data()]) to construct
+#' catch-representative domestic + foreign fishery length compositions, optional
+#' hierarchical Age-Length Key (ALK) marginal age compositions, and 3-stage
+#' hierarchical bootstrap Input Sample Sizes (`BootESS`) for single-fleet and
+#' multi-gear (`TRW`, `HAL`, `POT`) Stock Synthesis assessment models.
+#'
+#' @param species Numeric or character observer species code(s) (e.g., `202` for
+#'   Pacific cod). If `NULL`, looks up `fsh_sp_str` in the calling environment.
+#' @param species_catch Character AKFIN Catch Accounting species group code
+#'   (e.g., `"PCOD"`). If `NULL`, looks up `fsh_sp_label` in the calling environment.
+#' @param for_species_catch Character Foreign Blend species name (e.g.,
+#'   `"PACIFIC COD"`). If `NULL`, looks up `for_sp_label` in the calling environment.
+#' @param sp_area Character FMP subarea: `"BS"`, `"AI"`, or `"GOA"`. If `NULL`,
+#'   looks up `fsh_sp_area` in the calling environment.
+#' @param ly Integer terminal assessment year (`YEAR <= ly`). If `NULL`, looks up
+#'   `final_year` in the calling environment.
+#' @param PORT Logical; if `TRUE` (default), combines at-sea and shoreside port
+#'   observer data across Eras A--D; if `FALSE`, restricts both length and age
+#'   data to at-sea hauls.
+#' @inheritParams compute_catch_compositions
+#' @param afsc_con Active `DBIConnection` to the AFSC Oracle database (e.g., from
+#'   [fma_connect_afsc()]). If `NULL`, looks up `afsc` in the calling environment.
+#' @param akfin_con Active `DBIConnection` to the AKFIN Oracle database (e.g., from
+#'   [fma_connect_akfin()]). If `NULL`, looks up `akfin` in the calling environment.
+#' @param sql_dir Optional directory path overriding bundled `inst/sql/` queries.
+#' @param raw_data Optional pre-fetched `fma_raw_data` list returned by
+#'   [fma_pull_data()]. When supplied, skips all Oracle SQL queries and runs in
+#'   memory immediately.
+#'
+#' @inherit compute_catch_compositions return references
+#' @export
+#' @examples
+#' \dontrun{
+#' Sys.setenv(FMA_DATA_MODE = "confidential")
+#' afsc  <- fma_connect_afsc()
+#' akfin <- fma_connect_akfin()
+#'
+#' # Pull from Oracle once, then run or sensitivity-test in seconds:
+#' raw <- fma_pull_data(202, "PCOD", "PACIFIC COD", "BS", ly = 2024,
+#'                      PORT = TRUE, AGE = TRUE, afsc_con = afsc, akfin_con = akfin)
+#' comp <- FMA_ISS(raw_data = raw, SEX = FALSE, min_lengths = 10L,
+#'                 len_bins = seq(0.5, 119.5, 1), AGE = TRUE, boot_ess = TRUE)
+#' DBI::dbDisconnect(afsc)
+#' DBI::dbDisconnect(akfin)
+#' }
+FMA_ISS <- function(
+  species           = NULL,
+  species_catch     = NULL,
+  for_species_catch = NULL,
+  sp_area           = NULL,
+  ly                = NULL,
+  SEX               = TRUE,
+  PORT              = TRUE,
+  min_lengths       = 30L,
+  len_bins          = NULL,
+  AGE               = FALSE,
+  min_age           = 0L,
+  max_age           = 20L,
+  alk_by_gear       = TRUE,
+  alk_borrow        = c("none", "ialk", "pool"),
+  min_ages          = 1L,
+  ialk_smooth_sd    = 1.5,
+  ialk_max_iter     = 200L,
+  ialk_tol          = 1e-7,
+  boot_ess          = TRUE,
+  boot_n            = 500L,
+  boot_seed         = NULL,
+  default_deff      = 3.0,
+  afsc_con          = NULL,
+  akfin_con         = NULL,
+  sql_dir           = NULL,
+  raw_data          = NULL
+) {
+  if (is.null(raw_data)) {
+    caller_env <- parent.frame()
+    if (is.null(species))           species           <- get0("fsh_sp_str",   envir = caller_env)
+    if (is.null(species_catch))     species_catch     <- get0("fsh_sp_label", envir = caller_env)
+    if (is.null(for_species_catch)) for_species_catch <- get0("for_sp_label", envir = caller_env)
+    if (is.null(sp_area))           sp_area           <- get0("fsh_sp_area",  envir = caller_env)
+    if (is.null(ly))                ly                <- get0("final_year",   envir = caller_env)
+    if (is.null(afsc_con))          afsc_con          <- get0("afsc",         envir = caller_env)
+    if (is.null(akfin_con))         akfin_con         <- get0("akfin",        envir = caller_env)
+
+    raw_data <- fma_pull_data(
+      species           = species,
+      species_catch     = species_catch,
+      for_species_catch = for_species_catch,
+      sp_area           = sp_area,
+      ly                = ly,
+      PORT              = PORT,
+      AGE               = AGE,
+      afsc_con          = afsc_con,
+      akfin_con         = akfin_con,
+      sql_dir           = sql_dir
+    )
+  } else {
+    if (is.null(species)) species <- raw_data$species
+  }
+
   compute_catch_compositions(
-    all_length_dt = ALL_DATA,
-    catch_dt      = CATCH_ALL,
-    avwt_tables   = avwt_tables,
-    species       = species,
-    SEX           = SEX,
-    min_lengths   = min_lengths,
-    len_bins      = len_bins,
-    AGE           = AGE,
-    age_dt        = AGE_ALL,
-    min_age       = min_age,
-    max_age       = max_age,
-    alk_by_gear   = alk_by_gear,
-    boot_ess      = boot_ess,
-    boot_n        = boot_n,
-    boot_seed     = boot_seed,
-    default_deff  = default_deff
+    all_length_dt  = raw_data$all_length_dt,
+    catch_dt       = raw_data$catch_dt,
+    avwt_tables    = raw_data$avwt_tables,
+    species        = species,
+    SEX            = SEX,
+    min_lengths    = min_lengths,
+    len_bins       = len_bins,
+    AGE            = AGE,
+    age_dt         = raw_data$age_dt,
+    min_age        = min_age,
+    max_age        = max_age,
+    alk_by_gear    = alk_by_gear,
+    alk_borrow     = alk_borrow,
+    min_ages       = min_ages,
+    ialk_smooth_sd = ialk_smooth_sd,
+    ialk_max_iter  = ialk_max_iter,
+    ialk_tol       = ialk_tol,
+    boot_ess       = boot_ess,
+    boot_n         = boot_n,
+    boot_seed      = boot_seed,
+    default_deff   = default_deff
   )
 }
