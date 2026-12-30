@@ -923,6 +923,75 @@ par(op2)
 
 ---
 
+# Assessment QA & Diagnostic Guide
+
+## Interpreting `BootESS` vs. `BootESS_VR`
+
+`FMA_ISS()` reports two effective sample size metrics side by side on every length and age output table: the **McAllister--Ianelli Harmonic Mean (`BootESS`)** and the **Multinomial Variance-Ratio (`BootESS_VR`)**:
+
+$$\text{BootESS} = \left(\frac{1}{B}\sum_{b=1}^B \frac{\sum_{k=1}^K \big(\hat{p}_k^{(b)} - \hat{p}_k\big)^2}{\sum_{k=1}^K \hat{p}_k^{(b)}\big(1 - \hat{p}_k^{(b)}\big)}\right)^{-1}, \qquad \text{BootESS\_VR} = \frac{\sum_{k=1}^K \bar{p}_k\big(1 - \bar{p}_k\big)}{\frac{1}{B - 1}\sum_{b=1}^B \sum_{k=1}^K \big(\hat{p}_k^{(b)} - \bar{p}_k\big)^2}$$
+
+### Expected Closeness ($\text{BootESS} \approx \text{BootESS\_VR} - 1$)
+
+Because $f(p) = p(1 - p)$ is strictly concave, exact algebra across the $B$ bootstrap replicates gives:
+
+$$\frac{1}{B}\sum_{b=1}^B \sum_{k=1}^K \hat{p}_k^{(b)}\!\left(1 - \hat{p}_k^{(b)}\right) = \sum_{k=1}^K \bar{p}_k(1 - \bar{p}_k) - \frac{B - 1}{B}\sum_{k=1}^K \widehat{\text{Var}}_B(\hat{p}_k)$$
+
+Consequently, whenever bootstrap bias is negligible ($\bar{\mathbf{p}} \approx \hat{\mathbf{p}}$) and replicate diversity is stable across draws, the two estimators satisfy the baseline finite-sample relationship:
+
+$$\text{BootESS} \approx \text{BootESS\_VR} - 1$$
+
+* **Well-sampled years (`ESS > 50`, $\ge 10$ vessels/hauls)**: Expect `BootESS` and `BootESS_VR` to agree within **`1%--10%`** (e.g., `~199` vs. `200`), with `BootESS` slightly more conservative.
+* **Moderately sampled years (`ESS` between `15` and `50`)**: Expect **`10%--20%`** separation.
+* **Sparse or heavily clustered years (`ESS < 10`)**: Finite-sample mechanics alone produce a **`20%--40%`** offset, and school clustering widens the gap further.
+
+### Diagnostic Interpretation of `BootESS / BootESS_VR`
+
+| Observed Pattern | Statistical Cause | Recommended Data Check |
+| :--- | :--- | :--- |
+| **`BootESS` within ~10% of `BootESS_VR`** *(Ratio `0.85 -- 1.05`)* | Replicates are symmetric around $\hat{\mathbf{p}}$ with stable multinomial spread across bins; standard multinomial or Dirichlet-Multinomial likelihood assumptions hold cleanly. | Normal well-sampled fishery year; no intervention needed. |
+| **`BootESS` much smaller than `BootESS_VR`** *(Ratio `< 0.60`)* | **1. Strong vessel/school clustering:** Replicates drawing only 1--2 narrow-mode vessels simultaneously spike squared error $\|\hat{\mathbf{p}}^{(b)} - \hat{\mathbf{p}}\|^2$ **and** shrink replicate diversity $\sum_k \hat{p}_k^{(b)}(1 - \hat{p}_k^{(b)})$, pulling the harmonic mean down.<br>**2. Nonlinear estimation bias ($\bar{\mathbf{p}} \ne \hat{\mathbf{p}}$):** `BootESS` penalizes **total MSE** ($\text{Var} + \text{Bias}^2$) around the actual $\hat{\mathbf{p}}$ passed to SS3, whereas `BootESS_VR` only measures variance around the bootstrap mean $\bar{\mathbf{p}}$. | Inspect `NVESSEL`, `borrowed_deff$DEFF_BORROW`, `CATCH_PROP_IN_H1`, and (for ages) `NSAMP_AGE` and `ALK_EXACT_COV`. Consider coarser `len_bins` if 1-cm bins are ultra-sparse. |
+| **`BootESS` larger than `BootESS_VR`** *(Ratio `> 1.15`, less common)* | **Single-bin / dominant-cohort spike:** Point estimate $\hat{\mathbf{p}}$ concentrates $>80\text{--}90\%$ of catch in 1--2 bins (e.g., an extreme recruitment pulse or low plus-group), making $\sum_k \hat{p}_k(1 - \hat{p}_k)$ very small except in outlier replicates that spread mass into neighboring bins. | Check whether 1--2 length/age bins hold almost all catch or whether `max_age` is pooling too aggressively. |
+
+<div class="callout-box">
+**Stock Synthesis `Nsamp` Recommendation:** Use **`BootESS`** as the primary Stock Synthesis `Nsamp` input—matching the Stewart & Hamel (2014) and AFSC `afscISS` harmonic-mean convention—because it properly down-weights years affected by either severe school clustering or nonlinear catch-ratio / ALK bias relative to $\hat{\mathbf{p}}$. Use `ESS_RATIO = BootESS / BootESS_VR` (`< 0.5`) alongside `catch_coverage` as an automated QA screen.
+</div>
+
+## Pipeline QA Checklist & Automated Screening Snippet
+
+| Diagnostic Table & Column | Target / Healthy Range | Warning Flag & Action |
+| :--- | :--- | :--- |
+| `catch_coverage$COVERED_CATCH_PROP` | `>= 0.80` (`80%+` of Blend catch in kept strata) | `< 0.60`: Major catch strata fell below `min_lengths`; test lowering `min_lengths` (e.g., `10L` or `5L`). |
+| `catch_coverage$CATCH_PROP_IN_V1` | `<= 0.20` (`< 20%` of catch in single-vessel strata) | `> 0.35`: High reliance on Option A borrowed `DEFF_BORROW`; verify `borrowed_deff` values are reasonable. |
+| `length_single` / `age_single`: `BootESS / BootESS_VR` | `0.75 -- 1.05` | `< 0.50`: Severe intra-vessel clustering or sparse-bin leverage; inspect `NVESSEL` and bin width. |
+| `age_single$ALK_EXACT_COV` *(annual / pool)* | `>= 0.85` (`85%+` matched at exact 1-cm ALK) | `< 0.65`: Many catch lengths relied on 5-cm coarse fallback; check `NSAMP_AGE` or consider `alk_borrow = "ialk"`. |
+
+```{r qa-screening-demo}
+# One-step annual QA summary combining coverage, clustering, and ESS ratio flags:
+qa_len <- unique(demo_out$length_single[, .(
+  YEAR, NSAMP, NHAUL, NVESSEL,
+  BootESS    = round(BootESS, 1),
+  BootESS_VR = round(BootESS_VR, 1),
+  ESS_RATIO  = round(BootESS / BootESS_VR, 2)
+)])
+qa_summary <- merge(
+  qa_len,
+  demo_out$catch_coverage[, .(
+    YEAR,
+    COVERED_CATCH = round(COVERED_CATCH_PROP, 3),
+    V1_CATCH_PROP = round(CATCH_PROP_IN_V1, 3)
+  )],
+  by = "YEAR"
+)
+qa_summary[, QA_FLAG := fifelse(
+  ESS_RATIO < 0.60 | COVERED_CATCH < 0.75 | V1_CATCH_PROP > 0.35,
+  "CHECK_CLUSTERING_OR_COVERAGE", "OK"
+)]
+knitr::kable(qa_summary, caption = "Automated Annual QA Diagnostic Summary on Synthetic Fishery Run")
+```
+
+---
+
 # Production Stock Synthesis Workflow & Confidentiality Safeguards
 
 <div class="warn-box">
