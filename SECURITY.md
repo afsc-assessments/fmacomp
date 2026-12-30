@@ -51,14 +51,19 @@ setup_fma_credential("akfin")  # Second database connection
 ```r
 library(fmacomp)
 
-# Default ("synthetic"): reads data/synthetic/mock_summary.rds
-hauls <- fma_load_extract("mock_summary.rds")
+# Construct in-memory synthetic data to test MSA Rule-of-Three (>= 3 vessels & >= 3 processors)
+synth_df <- data.frame(
+  NMFS_AREA    = c(rep(610L, 6), rep(630L, 4)),
+  GEAR_TYPE    = c(rep("TRW", 6), rep("HAL", 4)),
+  VESSEL_ID    = c("V1", "V2", "V3", "V1", "V2", "V3", "V8", "V9", "V8", "V9"),
+  PROCESSOR_ID = c("P1", "P2", "P3", "P1", "P2", "P3", "P8", "P9", "P8", "P9"),
+  CATCH_MT     = c(10, 12, 15, 8, 9, 11, 4, 5, 3, 6)
+)
 
-# Screen summary with MSA Rule-of-Three (>= 3 vessels & >= 3 processors)
 safe_table <- fma_screen_summary(
-  hauls,
+  synth_df,
   group_cols    = c("NMFS_AREA", "GEAR_TYPE"),
-  value_cols    = c("OFFICIAL_TOTAL_CATCH_MT", "EXTRAPOLATED_WEIGHT_KG"),
+  value_cols    = "CATCH_MT",
   vessel_col    = "VESSEL_ID",
   processor_col = "PROCESSOR_ID"
 )

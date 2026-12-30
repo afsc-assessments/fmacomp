@@ -80,7 +80,7 @@ def test_security_gate_hook() -> None:
         {
             "toolCall": {
                 "name": "read_file",
-                "args": {"Path": str(ROOT / "data" / "synthetic" / "mock_summary.rds")},
+                "args": {"Path": str(ROOT / "README.md")},
             },
             "cwd": cwd,
             "workspacePaths": [cwd],
@@ -118,8 +118,13 @@ def test_r_helpers() -> None:
     r_code = (
         "source('R/db_connect.R'); source('R/confidentiality.R'); "
         "stopifnot(fma_get_mode() == 'synthetic'); "
-        "df <- fma_load_extract('mock_summary.rds'); "
-        "stopifnot(nrow(df) == 55L); "
+        "df <- data.frame("
+        "NMFS_AREA = c(rep(610L, 10), rep(630L, 4)), "
+        "GEAR_TYPE = c(rep('PTR', 10), rep('HAL', 4)), "
+        "VESSEL_ID = c(paste0('V', rep(1:5, 2)), 'V8', 'V9', 'V8', 'V9'), "
+        "PROCESSOR_ID = c(paste0('P', c(1:4, 1:4, 1:2)), 'P8', 'P9', 'P8', 'P9'), "
+        "OFFICIAL_TOTAL_CATCH_MT = seq_len(14)"
+        "); "
         "s <- fma_screen_summary(df, c('NMFS_AREA','GEAR_TYPE'), c('OFFICIAL_TOTAL_CATCH_MT'), "
         "vessel_col='VESSEL_ID', processor_col='PROCESSOR_ID'); "
         "r610 <- s[s$NMFS_AREA == 610, ]; r630 <- s[s$NMFS_AREA == 630, ]; "
@@ -167,13 +172,13 @@ def test_git_ignore_and_hooks() -> None:
         )
         assert chk.returncode == 0, f"Expected {ignored_target} to be git-ignored!"
 
-    # Verify synthetic data IS allowed by git
-    synth_chk = subprocess.run(
-        ["git", "check-ignore", "-q", "data/synthetic/mock_summary.rds"],
+    # Verify tracked R package files are NOT git-ignored
+    pkg_chk = subprocess.run(
+        ["git", "check-ignore", "-q", "R/FMA_ISS.R"],
         cwd=str(ROOT),
         check=False,
     )
-    assert synth_chk.returncode != 0, "Expected data/synthetic/mock_summary.rds NOT to be git-ignored!"
+    assert pkg_chk.returncode != 0, "Expected R/FMA_ISS.R NOT to be git-ignored!"
     print("[PASS] Git initialization, .gitignore rules, and .githooks/pre-commit verified.")
 
 
