@@ -59,7 +59,7 @@ DBI::dbDisconnect(akfin)
 
 ## Documentation
 
-- Full HTML technical guide & mathematical specification: [`docs/FMA_ISS_Guide.html`](docs/FMA_ISS_Guide.html)
+- Full HTML technical guide & mathematical specification: [`docs/FMA_ISS_Guide.html`]( https://afsc-assessments.github.io/fmacomp/FMA_ISS_Guide.html) 
 - Confidentiality & credential setup guide: [`SECURITY.md`](SECURITY.md)
 
 ---
