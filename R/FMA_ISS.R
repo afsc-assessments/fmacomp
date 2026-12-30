@@ -107,13 +107,16 @@ build_avewt_hierarchy <- function(haul_dt) {
 
 #' Impute Stratum Average Fish Weight In-Place
 #'
-#' Populates column `AVEWT` (`kg / fish`) on `dt` using a consistent gear-first
-#' fallback hierarchy: `YAGM -> YGM -> YGQ -> YAM -> YAQ -> YG -> Y`.
+#' Populates columns `AVEWT` (`kg / fish`) and `AVEWT_TIER` (`1L`--`7L`) on `dt`
+#' using a consistent gear-first fallback hierarchy:
+#' `1 = YAGM`, `2 = YGM`, `3 = YGQ`, `4 = YAM`, `5 = YAQ`, `6 = YG`, `7 = Y`.
+#' Tiers `1, 2, 3, 6` preserve gear selectivity (`POT` vs. `TRW` vs. `HAL`),
+#' whereas Tiers `4, 5, 7` cross-impute across gears.
 #'
 #' @param dt A `data.table` containing `YEAR`, `AREA2`, `GEAR`, `QUARTER`, and `MONTH`.
 #' @param avwt Named list of lookup tables returned by [build_avewt_hierarchy()].
 #'
-#' @return Modified `data.table` `dt` with column `AVEWT` added in-place.
+#' @return Modified `data.table` `dt` with columns `AVEWT` and `AVEWT_TIER` added in-place.
 #' @export
 assign_avewt_inplace <- function(dt, avwt) {
   dt[, c(".wt_yagm", ".wt_ygm", ".wt_ygq", ".wt_yam", ".wt_yaq", ".wt_yg", ".wt_y") := NA_real_]
@@ -125,6 +128,16 @@ assign_avewt_inplace <- function(dt, avwt) {
   dt[avwt$YG,   on = .(YEAR, GEAR),               .wt_yg   := i.AVE_WT]
   dt[avwt$Y,    on = .(YEAR),                     .wt_y    := i.AVE_WT]
 
+  dt[, AVEWT_TIER := data.table::fcase(
+    !is.na(.wt_yagm), 1L,
+    !is.na(.wt_ygm),  2L,
+    !is.na(.wt_ygq),  3L,
+    !is.na(.wt_yam),  4L,
+    !is.na(.wt_yaq),  5L,
+    !is.na(.wt_yg),   6L,
+    !is.na(.wt_y),    7L,
+    default = NA_integer_
+  )]
   dt[, AVEWT := data.table::fcoalesce(.wt_yagm, .wt_ygm, .wt_ygq, .wt_yam, .wt_yaq, .wt_yg, .wt_y)]
   dt[, c(".wt_yagm", ".wt_ygm", ".wt_ygq", ".wt_yam", ".wt_yaq", ".wt_yg", ".wt_y") := NULL]
   dt
@@ -175,10 +188,45 @@ map_to_len_bins <- function(lengths, len_bins) {
 
 #' @noRd
 calc_iss_from_replicates <- function(p_hat, P_boot) {
+  n_k <- length(p_hat)
+  na_vec <- rep(NA_real_, n_k)
   B <- ncol(P_boot)
   if (is.null(B) || B < 2L || sum(p_hat) <= 0) {
-    return(list(iss_hm = NA_real_, iss_vr = NA_real_))
+    return(list(
+      iss_hm = NA_real_,
+      iss_vr = NA_real_,
+      mc_cv  = NA_real_,
+      p_bar  = na_vec,
+      p_sd   = na_vec,
+      ci_lo  = na_vec,
+      ci_hi  = na_vec
+    ))
   }
+
+  # Bin-level bootstrap mean, SD, and Type-7 95% percentile envelope via partial Quickselect
+  p_bar <- rowMeans(P_boot)
+  var_k <- rowSums((P_boot - p_bar)^2) / (B - 1L)
+  p_sd  <- sqrt(pmax(0.0, var_k))
+
+  ci_lo <- numeric(n_k)
+  ci_hi <- numeric(n_k)
+  idx_lo <- 1.0 + (B - 1L) * 0.025
+  lo_f   <- as.integer(floor(idx_lo))
+  lo_c   <- as.integer(ceiling(idx_lo))
+  lo_w   <- idx_lo - lo_f
+  idx_hi <- 1.0 + (B - 1L) * 0.975
+  hi_f   <- as.integer(floor(idx_hi))
+  hi_c   <- as.integer(ceiling(idx_hi))
+  hi_w   <- idx_hi - hi_f
+  part_idx <- unique(c(lo_f, lo_c, hi_f, hi_c))
+
+  nz_rows <- which(p_bar > 0.0)
+  for (k in nz_rows) {
+    rk <- sort.int(P_boot[k, ], partial = part_idx)
+    ci_lo[k] <- (1.0 - lo_w) * rk[lo_f] + lo_w * rk[lo_c]
+    ci_hi[k] <- (1.0 - hi_w) * rk[hi_f] + hi_w * rk[hi_c]
+  }
+
   # Multinomial single-fish dispersion per replicate: sum_k p_k^(b) * (1 - p_k^(b))
   num_b <- colSums(P_boot * (1.0 - P_boot))
   # Squared deviation from point estimate: sum_k (p_k^(b) - p_hat_k)^2
@@ -186,21 +234,40 @@ calc_iss_from_replicates <- function(p_hat, P_boot) {
 
   valid <- num_b > 1e-12 & den_b >= 0
   if (!any(valid) || all(den_b[valid] <= 1e-15)) {
-    return(list(iss_hm = NA_real_, iss_vr = NA_real_))
+    return(list(
+      iss_hm = NA_real_,
+      iss_vr = NA_real_,
+      mc_cv  = NA_real_,
+      p_bar  = p_bar,
+      p_sd   = p_sd,
+      ci_lo  = ci_lo,
+      ci_hi  = ci_hi
+    ))
   }
 
-  inv_ess <- den_b[valid] / num_b[valid]
+  inv_ess  <- den_b[valid] / num_b[valid]
   mean_inv <- mean(inv_ess)
-  iss_hm <- if (mean_inv > 1e-15) 1.0 / mean_inv else NA_real_
+  iss_hm   <- if (mean_inv > 1e-15) 1.0 / mean_inv else NA_real_
+  mc_cv    <- if (length(inv_ess) >= 2L && mean_inv > 1e-15) {
+    stats::sd(inv_ess) / (mean_inv * sqrt(length(inv_ess)))
+  } else {
+    NA_real_
+  }
 
   # Direct Variance-Ratio cross-check across replicates
-  p_bar <- rowMeans(P_boot)
-  var_k <- rowSums((P_boot - p_bar)^2) / (B - 1L)
   sum_var <- sum(var_k)
-  num_vr <- sum(p_bar * (1.0 - p_bar))
-  iss_vr <- if (sum_var > 1e-15 && num_vr > 1e-12) num_vr / sum_var else NA_real_
+  num_vr  <- sum(p_bar * (1.0 - p_bar))
+  iss_vr  <- if (sum_var > 1e-15 && num_vr > 1e-12) num_vr / sum_var else NA_real_
 
-  list(iss_hm = iss_hm, iss_vr = iss_vr)
+  list(
+    iss_hm = iss_hm,
+    iss_vr = iss_vr,
+    mc_cv  = mc_cv,
+    p_bar  = p_bar,
+    p_sd   = p_sd,
+    ci_lo  = ci_lo,
+    ci_hi  = ci_hi
+  )
 }
 
 #' @noRd
@@ -1263,18 +1330,43 @@ run_three_stage_bootstrap <- function(
     boot_ayg <- stats::setNames(res_boot[[4L]], af_yg_keys)
   }
 
-  ## --- Populate BootESS (Harmonic Mean) & BootESS_VR on Length & Age Tables ---
-  iss_y_rows <- lapply(seq_len(n_years), function(yi) {
+  ## --- Populate BootESS, BootESS_VR, BootESS_MC_CV & Bin-Level Envelopes ---
+  n_tbins     <- length(target_bins)
+  iss_y_rows  <- vector("list", n_years)
+  cell_y_rows <- vector("list", n_years)
+  for (yi in seq_len(n_years)) {
     yr <- years_vec[yi]
     p_hat <- LF1[YEAR == yr]$FREQ
     iss <- calc_iss_from_replicates(p_hat, boot_y[[yi]])
-    data.table::data.table(YEAR = yr, BootESS_NEW = iss$iss_hm, BootESS_VR = iss$iss_vr)
-  })
-  iss_y_dt <- data.table::rbindlist(iss_y_rows)
+    iss_y_rows[[yi]] <- data.table::data.table(
+      YEAR = yr, BootESS_NEW = iss$iss_hm, BootESS_VR = iss$iss_vr, BootESS_MC_CV = iss$mc_cv
+    )
+    if (!use_sex) {
+      cell_y_rows[[yi]] <- data.table::data.table(
+        YEAR = yr, LENGTH = target_bins,
+        BOOT_MEAN = iss$p_bar, BOOT_SD = iss$p_sd, CI_LO = iss$ci_lo, CI_HI = iss$ci_hi
+      )
+    } else {
+      cell_y_rows[[yi]] <- data.table::data.table(
+        YEAR = yr, SEX = rep(sexs, each = n_tbins), LENGTH = rep(target_bins, times = 3L),
+        BOOT_MEAN = iss$p_bar, BOOT_SD = iss$p_sd, CI_LO = iss$ci_lo, CI_HI = iss$ci_hi
+      )
+    }
+  }
+  iss_y_dt  <- data.table::rbindlist(iss_y_rows)
+  cell_y_dt <- data.table::rbindlist(cell_y_rows)
 
-  LF1[iss_y_dt, on = "YEAR", `:=`(BootESS = i.BootESS_NEW, BootESS_VR = i.BootESS_VR)]
+  LF1[iss_y_dt, on = "YEAR", `:=`(
+    BootESS = i.BootESS_NEW, BootESS_VR = i.BootESS_VR, BootESS_MC_CV = i.BootESS_MC_CV
+  )]
+  lf_key_y <- if (!use_sex) c("YEAR", "LENGTH") else c("YEAR", "SEX", "LENGTH")
+  LF1[cell_y_dt, on = lf_key_y, `:=`(
+    BOOT_MEAN = i.BOOT_MEAN, BOOT_SD = i.BOOT_SD, CI_LO = i.CI_LO, CI_HI = i.CI_HI
+  )]
 
-  iss_yg_rows <- lapply(seq_len(n_yg), function(gi) {
+  iss_yg_rows  <- vector("list", n_yg)
+  cell_yg_rows <- vector("list", n_yg)
+  for (gi in seq_len(n_yg)) {
     yr <- yg_meta$YEAR[gi]
     gr <- yg_meta$GEAR[gi]
     if (!use_sex) {
@@ -1288,32 +1380,99 @@ run_three_stage_bootstrap <- function(
       p_hat <- full_g$FREQ
     }
     iss <- calc_iss_from_replicates(p_hat, boot_yg[[gi]])
-    data.table::data.table(YEAR = yr, GEAR = gr, BootESS_NEW = iss$iss_hm, BootESS_VR = iss$iss_vr)
-  })
-  iss_yg_dt <- data.table::rbindlist(iss_yg_rows)
+    iss_yg_rows[[gi]] <- data.table::data.table(
+      YEAR = yr, GEAR = gr, BootESS_NEW = iss$iss_hm, BootESS_VR = iss$iss_vr, BootESS_MC_CV = iss$mc_cv
+    )
+    if (!use_sex) {
+      cell_yg_rows[[gi]] <- data.table::data.table(
+        YEAR = yr, GEAR = gr, LENGTH = target_bins,
+        BOOT_MEAN = iss$p_bar, BOOT_SD = iss$p_sd, CI_LO = iss$ci_lo, CI_HI = iss$ci_hi
+      )
+    } else {
+      cell_yg_rows[[gi]] <- data.table::data.table(
+        YEAR = yr, GEAR = gr, SEX = rep(sexs, each = n_tbins), LENGTH = rep(target_bins, times = 3L),
+        BOOT_MEAN = iss$p_bar, BOOT_SD = iss$p_sd, CI_LO = iss$ci_lo, CI_HI = iss$ci_hi
+      )
+    }
+  }
+  iss_yg_dt  <- data.table::rbindlist(iss_yg_rows)
+  cell_yg_dt <- data.table::rbindlist(cell_yg_rows)
 
-  LF1.1[iss_yg_dt, on = c("YEAR", "GEAR"), `:=`(BootESS = i.BootESS_NEW, BootESS_VR = i.BootESS_VR)]
+  LF1.1[iss_yg_dt, on = c("YEAR", "GEAR"), `:=`(
+    BootESS = i.BootESS_NEW, BootESS_VR = i.BootESS_VR, BootESS_MC_CV = i.BootESS_MC_CV
+  )]
+  lf_key_yg <- if (!use_sex) c("YEAR", "GEAR", "LENGTH") else c("YEAR", "GEAR", "SEX", "LENGTH")
+  LF1.1[cell_yg_dt, on = lf_key_yg, `:=`(
+    BOOT_MEAN = i.BOOT_MEAN, BOOT_SD = i.BOOT_SD, CI_LO = i.CI_LO, CI_HI = i.CI_HI
+  )]
 
   if (has_age_boot) {
-    iss_ay_rows <- lapply(names(boot_ay), function(yr_c) {
-      yr <- as.integer(yr_c)
+    ay_names     <- names(boot_ay)
+    iss_ay_rows  <- vector("list", length(ay_names))
+    cell_ay_rows <- vector("list", length(ay_names))
+    for (ai in seq_along(ay_names)) {
+      yr_c  <- ay_names[ai]
+      yr    <- as.integer(yr_c)
       p_hat <- AF1[YEAR == yr]$FREQ
-      iss <- calc_iss_from_replicates(p_hat, boot_ay[[yr_c]])
-      data.table::data.table(YEAR = yr, BootESS_AGE = iss$iss_hm, BootESS_AGE_VR = iss$iss_vr)
-    })
-    iss_ay_dt <- data.table::rbindlist(iss_ay_rows)
-    AF1[iss_ay_dt, on = "YEAR", `:=`(BootESS = i.BootESS_AGE, BootESS_VR = i.BootESS_AGE_VR)]
+      iss   <- calc_iss_from_replicates(p_hat, boot_ay[[yr_c]])
+      iss_ay_rows[[ai]] <- data.table::data.table(
+        YEAR = yr, BootESS_AGE = iss$iss_hm, BootESS_AGE_VR = iss$iss_vr, BootESS_MC_CV = iss$mc_cv
+      )
+      if (!use_sex) {
+        cell_ay_rows[[ai]] <- data.table::data.table(
+          YEAR = yr, AGE = age_vec,
+          BOOT_MEAN = iss$p_bar, BOOT_SD = iss$p_sd, CI_LO = iss$ci_lo, CI_HI = iss$ci_hi
+        )
+      } else {
+        cell_ay_rows[[ai]] <- data.table::data.table(
+          YEAR = yr, SEX = rep(sexs, each = K_ages), AGE = rep(age_vec, times = 3L),
+          BOOT_MEAN = iss$p_bar, BOOT_SD = iss$p_sd, CI_LO = iss$ci_lo, CI_HI = iss$ci_hi
+        )
+      }
+    }
+    iss_ay_dt  <- data.table::rbindlist(iss_ay_rows)
+    cell_ay_dt <- data.table::rbindlist(cell_ay_rows)
+    AF1[iss_ay_dt, on = "YEAR", `:=`(
+      BootESS = i.BootESS_AGE, BootESS_VR = i.BootESS_AGE_VR, BootESS_MC_CV = i.BootESS_MC_CV
+    )]
+    af_key_y <- if (!use_sex) c("YEAR", "AGE") else c("YEAR", "SEX", "AGE")
+    AF1[cell_ay_dt, on = af_key_y, `:=`(
+      BOOT_MEAN = i.BOOT_MEAN, BOOT_SD = i.BOOT_SD, CI_LO = i.CI_LO, CI_HI = i.CI_HI
+    )]
 
-    iss_ayg_rows <- lapply(seq_len(nrow(af_yg_meta)), function(r_i) {
-      yr <- af_yg_meta$YEAR[r_i]
-      gr <- af_yg_meta$GEAR[r_i]
+    n_ayg         <- nrow(af_yg_meta)
+    iss_ayg_rows  <- vector("list", n_ayg)
+    cell_ayg_rows <- vector("list", n_ayg)
+    for (r_i in seq_len(n_ayg)) {
+      yr    <- af_yg_meta$YEAR[r_i]
+      gr    <- af_yg_meta$GEAR[r_i]
       key_c <- af_yg_keys[r_i]
       p_hat <- AF1.1[YEAR == yr & GEAR == gr]$FREQ
-      iss <- calc_iss_from_replicates(p_hat, boot_ayg[[key_c]])
-      data.table::data.table(YEAR = yr, GEAR = gr, BootESS_AGE = iss$iss_hm, BootESS_AGE_VR = iss$iss_vr)
-    })
-    iss_ayg_dt <- data.table::rbindlist(iss_ayg_rows)
-    AF1.1[iss_ayg_dt, on = c("YEAR", "GEAR"), `:=`(BootESS = i.BootESS_AGE, BootESS_VR = i.BootESS_AGE_VR)]
+      iss   <- calc_iss_from_replicates(p_hat, boot_ayg[[key_c]])
+      iss_ayg_rows[[r_i]] <- data.table::data.table(
+        YEAR = yr, GEAR = gr, BootESS_AGE = iss$iss_hm, BootESS_AGE_VR = iss$iss_vr, BootESS_MC_CV = iss$mc_cv
+      )
+      if (!use_sex) {
+        cell_ayg_rows[[r_i]] <- data.table::data.table(
+          YEAR = yr, GEAR = gr, AGE = age_vec,
+          BOOT_MEAN = iss$p_bar, BOOT_SD = iss$p_sd, CI_LO = iss$ci_lo, CI_HI = iss$ci_hi
+        )
+      } else {
+        cell_ayg_rows[[r_i]] <- data.table::data.table(
+          YEAR = yr, GEAR = gr, SEX = rep(sexs, each = K_ages), AGE = rep(age_vec, times = 3L),
+          BOOT_MEAN = iss$p_bar, BOOT_SD = iss$p_sd, CI_LO = iss$ci_lo, CI_HI = iss$ci_hi
+        )
+      }
+    }
+    iss_ayg_dt  <- data.table::rbindlist(iss_ayg_rows)
+    cell_ayg_dt <- data.table::rbindlist(cell_ayg_rows)
+    AF1.1[iss_ayg_dt, on = c("YEAR", "GEAR"), `:=`(
+      BootESS = i.BootESS_AGE, BootESS_VR = i.BootESS_AGE_VR, BootESS_MC_CV = i.BootESS_MC_CV
+    )]
+    af_key_yg <- if (!use_sex) c("YEAR", "GEAR", "AGE") else c("YEAR", "GEAR", "SEX", "AGE")
+    AF1.1[cell_ayg_dt, on = af_key_yg, `:=`(
+      BOOT_MEAN = i.BOOT_MEAN, BOOT_SD = i.BOOT_SD, CI_LO = i.CI_LO, CI_HI = i.CI_HI
+    )]
   }
 
   list(
@@ -1457,6 +1616,11 @@ compute_catch_compositions <- function(
   CATCHT[, NUMBER := TONS / (AVEWT / 1000)]
   CATCHT <- CATCHT[!is.na(NUMBER) & NUMBER > 0]
 
+  avewt_tier_summary <- CATCHT[, .(
+    AVEWT_EXACT_PROP = sum(TONS[AVEWT_TIER == 1L]) / sum(TONS),
+    AVEWT_GEAR_PROP  = sum(TONS[AVEWT_TIER %in% c(1L, 2L, 3L, 6L)]) / sum(TONS)
+  ), by = .(YEAR)]
+
   CATCHT4 <- CATCHT[, .(YAGM_TONS = sum(TONS), YAGM_TNUM = sum(NUMBER)),
                     by = .(YEAR, GEAR, AREA2, MONTH)]
   CATCHT4[, `:=`(
@@ -1586,15 +1750,17 @@ compute_catch_compositions <- function(
     y7[is.na(FREQ), FREQ := 0]
 
     ess1 <- y_kept[, .(
-      BootESS    = NA_real_,
-      BootESS_VR = NA_real_,
-      df         = NA_real_,
-      NSAMP      = sum(SUM_FREQUENCY),
-      NHAUL      = data.table::uniqueN(HAUL_UID),
-      NVESSEL    = data.table::uniqueN(VESSEL_UID),
-      NSTRATA    = data.table::uniqueN(STRATA)
+      BootESS       = NA_real_,
+      BootESS_VR    = NA_real_,
+      BootESS_MC_CV = NA_real_,
+      df            = NA_real_,
+      NSAMP         = sum(SUM_FREQUENCY),
+      NHAUL         = data.table::uniqueN(HAUL_UID),
+      NVESSEL       = data.table::uniqueN(VESSEL_UID),
+      NSTRATA       = data.table::uniqueN(STRATA)
     ), by = .(YEAR)]
     LF1 <- merge(y7, ess1, by = "YEAR", all.x = TRUE)
+    LF1[, `:=`(BOOT_MEAN = NA_real_, BOOT_SD = NA_real_, CI_LO = NA_real_, CI_HI = NA_real_)]
     data.table::setorder(LF1, YEAR, LENGTH)
 
     yg_pairs <- unique(y_kept[, .(YEAR, GEAR)])
@@ -1606,16 +1772,18 @@ compute_catch_compositions <- function(
     y7_g[is.na(FREQ), FREQ := 0]
 
     ess2 <- y_kept[, .(
-      BootESS    = NA_real_,
-      BootESS_VR = NA_real_,
-      df         = NA_real_,
-      NSAMP      = sum(SUM_FREQUENCY),
-      NHAUL      = data.table::uniqueN(HAUL_UID),
-      NVESSEL    = data.table::uniqueN(VESSEL_UID),
-      NSTRATA    = data.table::uniqueN(STRATA)
+      BootESS       = NA_real_,
+      BootESS_VR    = NA_real_,
+      BootESS_MC_CV = NA_real_,
+      df            = NA_real_,
+      NSAMP         = sum(SUM_FREQUENCY),
+      NHAUL         = data.table::uniqueN(HAUL_UID),
+      NVESSEL       = data.table::uniqueN(VESSEL_UID),
+      NSTRATA       = data.table::uniqueN(STRATA)
     ), by = .(YEAR, GEAR)]
     LF1.1 <- merge(y7_g, ess2, by = c("YEAR", "GEAR"), all.x = TRUE)
     LF1.1 <- LF1.1[NSAMP > 0]
+    LF1.1[, `:=`(BOOT_MEAN = NA_real_, BOOT_SD = NA_real_, CI_LO = NA_real_, CI_HI = NA_real_)]
     data.table::setorder(LF1.1, YEAR, GEAR, LENGTH)
   } else {
     sexs <- c("1", "2", "3")
@@ -1636,16 +1804,18 @@ compute_catch_compositions <- function(
     ess_grid1 <- data.table::CJ(YEAR = years_present, SEX = sexs)
     ess1 <- merge(ess_grid1, ess_raw1, by = c("YEAR", "SEX"), all.x = TRUE)
     ess1[, `:=`(
-      BootESS    = NA_real_,
-      BootESS_VR = NA_real_,
-      df         = NA_real_,
-      NSAMP      = data.table::fifelse(is.na(NSAMP), 0, as.numeric(NSAMP)),
-      NHAUL      = data.table::fifelse(is.na(NHAUL), 0L, NHAUL),
-      NVESSEL    = data.table::fifelse(is.na(NVESSEL), 0L, NVESSEL),
-      NSTRATA    = data.table::fifelse(is.na(NSTRATA), 0L, NSTRATA)
+      BootESS       = NA_real_,
+      BootESS_VR    = NA_real_,
+      BootESS_MC_CV = NA_real_,
+      df            = NA_real_,
+      NSAMP         = data.table::fifelse(is.na(NSAMP), 0, as.numeric(NSAMP)),
+      NHAUL         = data.table::fifelse(is.na(NHAUL), 0L, NHAUL),
+      NVESSEL       = data.table::fifelse(is.na(NVESSEL), 0L, NVESSEL),
+      NSTRATA       = data.table::fifelse(is.na(NSTRATA), 0L, NSTRATA)
     )]
-    data.table::setcolorder(ess1, c("YEAR", "SEX", "BootESS", "BootESS_VR", "df", "NSAMP", "NHAUL", "NVESSEL", "NSTRATA"))
+    data.table::setcolorder(ess1, c("YEAR", "SEX", "BootESS", "BootESS_VR", "BootESS_MC_CV", "df", "NSAMP", "NHAUL", "NVESSEL", "NSTRATA"))
     LF1 <- merge(y7, ess1, by = c("YEAR", "SEX"), all.x = TRUE)
+    LF1[, `:=`(BOOT_MEAN = NA_real_, BOOT_SD = NA_real_, CI_LO = NA_real_, CI_HI = NA_real_)]
     data.table::setorder(LF1, YEAR, SEX, LENGTH)
 
     yg_pairs <- unique(y_kept[, .(YEAR, GEAR)])
@@ -1666,17 +1836,19 @@ compute_catch_compositions <- function(
     ess_grid2 <- yg_pairs[, .(SEX = sexs), by = .(YEAR, GEAR)]
     ess2 <- merge(ess_grid2, ess_raw2, by = c("YEAR", "GEAR", "SEX"), all.x = TRUE)
     ess2[, `:=`(
-      BootESS    = NA_real_,
-      BootESS_VR = NA_real_,
-      df         = NA_real_,
-      NSAMP      = data.table::fifelse(is.na(NSAMP), 0, as.numeric(NSAMP)),
-      NHAUL      = data.table::fifelse(is.na(NHAUL), 0L, NHAUL),
-      NVESSEL    = data.table::fifelse(is.na(NVESSEL), 0L, NVESSEL),
-      NSTRATA    = data.table::fifelse(is.na(NSTRATA), 0L, NSTRATA)
+      BootESS       = NA_real_,
+      BootESS_VR    = NA_real_,
+      BootESS_MC_CV = NA_real_,
+      df            = NA_real_,
+      NSAMP         = data.table::fifelse(is.na(NSAMP), 0, as.numeric(NSAMP)),
+      NHAUL         = data.table::fifelse(is.na(NHAUL), 0L, NHAUL),
+      NVESSEL       = data.table::fifelse(is.na(NVESSEL), 0L, NVESSEL),
+      NSTRATA       = data.table::fifelse(is.na(NSTRATA), 0L, NSTRATA)
     )]
-    data.table::setcolorder(ess2, c("YEAR", "SEX", "GEAR", "BootESS", "BootESS_VR", "df", "NSAMP", "NHAUL", "NVESSEL", "NSTRATA"))
+    data.table::setcolorder(ess2, c("YEAR", "SEX", "GEAR", "BootESS", "BootESS_VR", "BootESS_MC_CV", "df", "NSAMP", "NHAUL", "NVESSEL", "NSTRATA"))
     LF1.1 <- merge(y7_g, ess2, by = c("YEAR", "SEX", "GEAR"), all.x = TRUE)
     LF1.1 <- LF1.1[NSAMP > 0]
+    LF1.1[, `:=`(BOOT_MEAN = NA_real_, BOOT_SD = NA_real_, CI_LO = NA_real_, CI_HI = NA_real_)]
     data.table::setorder(LF1.1, YEAR, GEAR, SEX, LENGTH)
   }
 
@@ -1696,6 +1868,32 @@ compute_catch_compositions <- function(
     CATCH_PROP_IN_H1   = sum(YAGM_TNUM[!is.na(COVERED) & YAGM_NHAUL == 1L]) / sum(YAGM_TNUM),
     CATCH_PROP_IN_V1   = sum(YAGM_TNUM[!is.na(COVERED) & YAGM_NVESSEL == 1L]) / sum(YAGM_TNUM)
   ), by = .(YEAR)]
+
+  # Diagnostic 5: AVEWT imputation tier share + Catch-weighted vs. Raw length shift (TVD & mean cm)
+  mean_len_dt <- y_kept[, .(
+    MEAN_LEN_WT  = sum(WEIGHTX * LENGTH) / sum(WEIGHTX),
+    MEAN_LEN_RAW = sum(SUM_FREQUENCY * LENGTH) / sum(SUM_FREQUENCY)
+  ), by = .(YEAR)]
+  mean_len_dt[, MEAN_LEN_SHIFT := MEAN_LEN_WT - MEAN_LEN_RAW]
+
+  if (!SEX) {
+    raw_bin_dt <- y_kept[, .(RAW_N = sum(SUM_FREQUENCY)), by = .(YEAR, LENGTH = LEN_BIN)]
+    raw_bin_dt[, P_RAW := RAW_N / sum(RAW_N), by = .(YEAR)]
+    tvd_cmp <- merge(LF1[, .(YEAR, LENGTH, FREQ)], raw_bin_dt[, .(YEAR, LENGTH, P_RAW)],
+                     by = c("YEAR", "LENGTH"), all.x = TRUE)
+  } else {
+    raw_bin_dt <- y_kept[, .(RAW_N = sum(SUM_FREQUENCY)), by = .(YEAR, SEX, LENGTH = LEN_BIN)]
+    raw_bin_dt[, P_RAW := RAW_N / sum(RAW_N), by = .(YEAR)]
+    tvd_cmp <- merge(LF1[, .(YEAR, SEX, LENGTH, FREQ)], raw_bin_dt[, .(YEAR, SEX, LENGTH, P_RAW)],
+                     by = c("YEAR", "SEX", "LENGTH"), all.x = TRUE)
+  }
+  tvd_cmp[is.na(P_RAW), P_RAW := 0.0]
+  tvd_dt <- tvd_cmp[, .(TVD_WT = 0.5 * sum(abs(FREQ - P_RAW))), by = .(YEAR)]
+
+  catch_cov_summary <- merge(catch_cov_summary, avewt_tier_summary, by = "YEAR", all.x = TRUE)
+  catch_cov_summary <- merge(catch_cov_summary, mean_len_dt, by = "YEAR", all.x = TRUE)
+  catch_cov_summary <- merge(catch_cov_summary, tvd_dt, by = "YEAR", all.x = TRUE)
+  data.table::setorder(catch_cov_summary, YEAR)
 
   ## 4. Optional Catch-Weighted Fishery Age Composition via Hierarchical ALK
   ages <- NULL
@@ -1732,8 +1930,18 @@ compute_catch_compositions <- function(
         )
         AF1   <- age_res$age_single
         AF1.1 <- age_res$age_by_gear
-        if (nrow(AF1) > 0L)   AF1[, `:=`(BootESS = NA_real_, BootESS_VR = NA_real_)]
-        if (nrow(AF1.1) > 0L) AF1.1[, `:=`(BootESS = NA_real_, BootESS_VR = NA_real_)]
+        if (nrow(AF1) > 0L) {
+          AF1[, `:=`(
+            BootESS = NA_real_, BootESS_VR = NA_real_, BootESS_MC_CV = NA_real_,
+            BOOT_MEAN = NA_real_, BOOT_SD = NA_real_, CI_LO = NA_real_, CI_HI = NA_real_
+          )]
+        }
+        if (nrow(AF1.1) > 0L) {
+          AF1.1[, `:=`(
+            BootESS = NA_real_, BootESS_VR = NA_real_, BootESS_MC_CV = NA_real_,
+            BOOT_MEAN = NA_real_, BOOT_SD = NA_real_, CI_LO = NA_real_, CI_HI = NA_real_
+          )]
+        }
       }
     }
   }
@@ -2692,5 +2900,280 @@ FMA_ISS <- function(
     boot_n         = boot_n,
     boot_seed      = boot_seed,
     default_deff   = default_deff
+  )
+}
+
+#' Summarize Stock Assessment QA Diagnostics from FMA Composition Output
+#'
+#' Extracts and computes annual and gear-specific stock assessment quality
+#' assurance (QA) diagnostics from the output of [FMA_ISS()] or
+#' [compute_catch_compositions()], including:
+#' \enumerate{
+#'   \item Harmonic-Mean vs. Variance-Ratio consistency (`ESS_RATIO = BootESS / BootESS_VR`),
+#'   \item Realized cluster Design Effect (`DEFF_REALIZED = NSAMP / BootESS`) and
+#'     Effective Fish per Haul (`ESS_PER_HAUL = BootESS / NHAUL`),
+#'   \item Age-vs-Length precision bottleneck (`AGE_TO_LEN_ESS = BootESS_AGE / BootESS_LEN`),
+#'   \item Monte Carlo convergence precision (`BootESS_MC_CV`),
+#'   \item Catch-weighting vs. raw observer sample shift (`MEAN_LEN_SHIFT`, `TVD_WT`)
+#'     and average-weight imputation tier audit (`AVEWT_EXACT_PROP`, `AVEWT_GEAR_PROP`),
+#'   \item Bootstrap bias vs. variance decomposition (`MAX_ABS_BIAS = max(|BOOT_MEAN - FREQ|)`).
+#' }
+#'
+#' @param comp Output list returned by [FMA_ISS()] or [compute_catch_compositions()]
+#'   (supports both `AGE = FALSE` 2-element lists and `AGE = TRUE` named lists).
+#'
+#' @return A named list (`class = c("fma_diagnostics", "list")`) containing:
+#'   * `length_qa`: Annual single-fleet length QA `data.table` (`YEAR`, `NSAMP`,
+#'     `NHAUL`, `NVESSEL`, `NSTRATA`, `BootESS`, `BootESS_VR`, `ESS_RATIO`,
+#'     `BootESS_MC_CV`, `DEFF_REALIZED`, `ESS_PER_HAUL`, `MAX_ABS_BIAS`,
+#'     `TOTAL_CATCH_TONS`, `COVERED_CATCH_PROP`, `CATCH_PROP_IN_V1`,
+#'     `AVEWT_EXACT_PROP`, `AVEWT_GEAR_PROP`, `MEAN_LEN_WT`, `MEAN_LEN_RAW`,
+#'     `MEAN_LEN_SHIFT`, `TVD_WT`, `QA_FLAG`).
+#'   * `gear_length_qa`: Gear-specific length QA `data.table` (`YEAR`, `GEAR`, ...).
+#'   * `age_qa`: Annual single-fleet age QA `data.table` when age compositions
+#'     are present (`YEAR`, `ALK_METHOD`, `NSAMP_AGE`, `NHAUL_AGE`, `NVESSEL_AGE`,
+#'     `ALK_EXACT_COV`, `BootESS_AGE`, `BootESS_AGE_VR`, `AGE_ESS_RATIO`,
+#'     `BootESS_AGE_MC_CV`, `DEFF_AGE_REALIZED`, `BootESS_LEN`, `AGE_TO_LEN_ESS`,
+#'     `BOTTLENECK`, `MEAN_AGE`, `BOOT_MEAN_AGE`, `MAX_ABS_BIAS`, `QA_FLAG`), or
+#'     `NULL` when `AGE = FALSE`.
+#' @export
+fma_diagnose <- function(comp) {
+  if (!is.list(comp) || length(comp) < 2L) {
+    stop("`comp` must be a composition output list from FMA_ISS() or compute_catch_compositions().", call. = FALSE)
+  }
+
+  has_named <- !is.null(names(comp)) && "length_single" %in% names(comp)
+  lf1   <- data.table::as.data.table(if (has_named) comp$length_single  else comp[[1L]])
+  lf1.1 <- data.table::as.data.table(if (has_named) comp$length_by_gear else comp[[2L]])
+  ccov  <- if (has_named) comp$catch_coverage else attr(comp, "catch_coverage")
+  af1   <- if (has_named && !is.null(comp$age_single)) data.table::as.data.table(comp$age_single) else NULL
+
+  has_sex_lf <- "SEX" %in% names(lf1)
+
+  # 1. Annual Single-Fleet Length QA
+  if (!has_sex_lf) {
+    l_samp <- lf1[, .(
+      NSAMP   = NSAMP[1L],
+      NHAUL   = NHAUL[1L],
+      NVESSEL = NVESSEL[1L],
+      NSTRATA = NSTRATA[1L]
+    ), by = .(YEAR)]
+  } else {
+    l_sex <- unique(lf1[, .(YEAR, SEX, NSAMP, NHAUL, NVESSEL, NSTRATA)])
+    l_samp <- l_sex[, .(
+      NSAMP   = sum(NSAMP, na.rm = TRUE),
+      NHAUL   = max(NHAUL, na.rm = TRUE),
+      NVESSEL = max(NVESSEL, na.rm = TRUE),
+      NSTRATA = max(NSTRATA, na.rm = TRUE)
+    ), by = .(YEAR)]
+  }
+
+  l_boot <- lf1[, .(
+    BootESS       = BootESS[1L],
+    BootESS_VR    = BootESS_VR[1L],
+    BootESS_MC_CV = if ("BootESS_MC_CV" %in% names(lf1)) BootESS_MC_CV[1L] else NA_real_,
+    MAX_ABS_BIAS  = if ("BOOT_MEAN" %in% names(lf1) && !all(is.na(BOOT_MEAN))) {
+      max(abs(BOOT_MEAN - FREQ), na.rm = TRUE)
+    } else {
+      NA_real_
+    },
+    MEAN_LEN_BIN  = sum(FREQ * LENGTH)
+  ), by = .(YEAR)]
+
+  length_qa <- merge(l_samp, l_boot, by = "YEAR", all.x = TRUE)
+  length_qa[, `:=`(
+    ESS_RATIO     = BootESS / BootESS_VR,
+    DEFF_REALIZED = data.table::fifelse(!is.na(BootESS) & BootESS > 0, NSAMP / BootESS, NA_real_),
+    ESS_PER_HAUL  = data.table::fifelse(!is.na(BootESS) & NHAUL > 0, BootESS / NHAUL, NA_real_)
+  )]
+
+  if (!is.null(ccov) && nrow(ccov) > 0L) {
+    ccov_dt <- data.table::as.data.table(ccov)
+    keep_cc <- intersect(
+      c("YEAR", "TOTAL_CATCH_TONS", "COVERED_CATCH_PROP", "CATCH_PROP_IN_V1",
+        "AVEWT_EXACT_PROP", "AVEWT_GEAR_PROP", "MEAN_LEN_WT", "MEAN_LEN_RAW",
+        "MEAN_LEN_SHIFT", "TVD_WT"),
+      names(ccov_dt)
+    )
+    length_qa <- merge(length_qa, ccov_dt[, ..keep_cc], by = "YEAR", all.x = TRUE)
+  }
+  if (!"MEAN_LEN_WT" %in% names(length_qa)) {
+    length_qa[, MEAN_LEN_WT := MEAN_LEN_BIN]
+  }
+  length_qa[, MEAN_LEN_BIN := NULL]
+
+  build_len_flags <- function(dt) {
+    n <- nrow(dt)
+    out <- character(n)
+    cov_v  <- if ("COVERED_CATCH_PROP" %in% names(dt)) dt$COVERED_CATCH_PROP else rep(NA_real_, n)
+    gear_v <- if ("AVEWT_GEAR_PROP" %in% names(dt))    dt$AVEWT_GEAR_PROP    else rep(NA_real_, n)
+    rat_v  <- dt$ESS_RATIO
+    cv_v   <- dt$BootESS_MC_CV
+    bias_v <- dt$MAX_ABS_BIAS
+    for (i in seq_len(n)) {
+      fl <- character(0)
+      if (!is.na(cov_v[i])  && cov_v[i] < 0.70)                     fl <- c(fl, "LOW_CATCH_COV(<70%)")
+      if (!is.na(gear_v[i]) && gear_v[i] < 0.80)                    fl <- c(fl, "CROSS_GEAR_AVEWT(>20%)")
+      if (!is.na(rat_v[i])  && (rat_v[i] < 0.70 || rat_v[i] > 1.35)) fl <- c(fl, "ESS_HM_VR_DIVERGENCE")
+      if (!is.na(cv_v[i])   && cv_v[i] > 0.10)                      fl <- c(fl, "HIGH_MC_NOISE(CV>10%)")
+      if (!is.na(bias_v[i]) && bias_v[i] > 0.02)                    fl <- c(fl, "BOOT_BIAS(>0.02)")
+      out[i] <- if (length(fl) == 0L) "OK" else paste(fl, collapse = "; ")
+    }
+    out
+  }
+  length_qa[, QA_FLAG := build_len_flags(length_qa)]
+  data.table::setorder(length_qa, YEAR)
+
+  # 2. Gear-Specific Length QA
+  if (nrow(lf1.1) > 0L) {
+    if (!"SEX" %in% names(lf1.1)) {
+      g_samp <- lf1.1[, .(
+        NSAMP   = NSAMP[1L],
+        NHAUL   = NHAUL[1L],
+        NVESSEL = NVESSEL[1L],
+        NSTRATA = NSTRATA[1L]
+      ), by = .(YEAR, GEAR)]
+    } else {
+      g_sex <- unique(lf1.1[, .(YEAR, GEAR, SEX, NSAMP, NHAUL, NVESSEL, NSTRATA)])
+      g_samp <- g_sex[, .(
+        NSAMP   = sum(NSAMP, na.rm = TRUE),
+        NHAUL   = max(NHAUL, na.rm = TRUE),
+        NVESSEL = max(NVESSEL, na.rm = TRUE),
+        NSTRATA = max(NVESSEL, na.rm = TRUE)
+      ), by = .(YEAR, GEAR)]
+    }
+    g_boot <- lf1.1[, .(
+      BootESS       = BootESS[1L],
+      BootESS_VR    = BootESS_VR[1L],
+      BootESS_MC_CV = if ("BootESS_MC_CV" %in% names(lf1.1)) BootESS_MC_CV[1L] else NA_real_,
+      MAX_ABS_BIAS  = if ("BOOT_MEAN" %in% names(lf1.1) && !all(is.na(BOOT_MEAN))) {
+        max(abs(BOOT_MEAN - FREQ), na.rm = TRUE)
+      } else {
+        NA_real_
+      },
+      MEAN_LEN_WT   = sum(FREQ * LENGTH)
+    ), by = .(YEAR, GEAR)]
+    gear_length_qa <- merge(g_samp, g_boot, by = c("YEAR", "GEAR"), all.x = TRUE)
+    gear_length_qa[, `:=`(
+      ESS_RATIO     = BootESS / BootESS_VR,
+      DEFF_REALIZED = data.table::fifelse(!is.na(BootESS) & BootESS > 0, NSAMP / BootESS, NA_real_),
+      ESS_PER_HAUL  = data.table::fifelse(!is.na(BootESS) & NHAUL > 0, BootESS / NHAUL, NA_real_)
+    )]
+    data.table::setorder(gear_length_qa, YEAR, GEAR)
+  } else {
+    gear_length_qa <- data.table::data.table()
+  }
+
+  # 3. Annual Single-Fleet Age QA (when AGE = TRUE and age_single is non-empty)
+  age_qa <- NULL
+  if (!is.null(af1) && nrow(af1) > 0L) {
+    has_sex_af <- "SEX" %in% names(af1)
+    if (!has_sex_af) {
+      a_samp <- af1[, .(
+        ALK_METHOD    = if ("ALK_METHOD" %in% names(af1)) ALK_METHOD[1L] else "annual",
+        NSAMP_AGE     = NSAMP_AGE[1L],
+        NHAUL_AGE     = NHAUL_AGE[1L],
+        NVESSEL_AGE   = NVESSEL_AGE[1L],
+        ALK_EXACT_COV = if ("ALK_EXACT_COV" %in% names(af1)) ALK_EXACT_COV[1L] else NA_real_
+      ), by = .(YEAR)]
+    } else {
+      a_sex <- unique(af1[, intersect(
+        c("YEAR", "SEX", "ALK_METHOD", "NSAMP_AGE", "NHAUL_AGE", "NVESSEL_AGE", "ALK_EXACT_COV"),
+        names(af1)
+      ), with = FALSE])
+      a_samp <- a_sex[, .(
+        ALK_METHOD    = if ("ALK_METHOD" %in% names(a_sex)) ALK_METHOD[1L] else "annual",
+        NSAMP_AGE     = sum(NSAMP_AGE, na.rm = TRUE),
+        NHAUL_AGE     = max(NHAUL_AGE, na.rm = TRUE),
+        NVESSEL_AGE   = max(NVESSEL_AGE, na.rm = TRUE),
+        ALK_EXACT_COV = if ("ALK_EXACT_COV" %in% names(a_sex) && !all(is.na(ALK_EXACT_COV))) {
+          mean(ALK_EXACT_COV, na.rm = TRUE)
+        } else {
+          NA_real_
+        }
+      ), by = .(YEAR)]
+    }
+
+    a_boot <- af1[, .(
+      BootESS_AGE       = BootESS[1L],
+      BootESS_AGE_VR    = BootESS_VR[1L],
+      BootESS_AGE_MC_CV = if ("BootESS_MC_CV" %in% names(af1)) BootESS_MC_CV[1L] else NA_real_,
+      MEAN_AGE          = sum(FREQ * AGE),
+      BOOT_MEAN_AGE     = if ("BOOT_MEAN" %in% names(af1) && !all(is.na(BOOT_MEAN))) {
+        sum(BOOT_MEAN * AGE)
+      } else {
+        NA_real_
+      },
+      MAX_ABS_BIAS      = if ("BOOT_MEAN" %in% names(af1) && !all(is.na(BOOT_MEAN))) {
+        max(abs(BOOT_MEAN - FREQ), na.rm = TRUE)
+      } else {
+        NA_real_
+      }
+    ), by = .(YEAR)]
+
+    age_qa <- merge(a_samp, a_boot, by = "YEAR", all.x = TRUE)
+    age_qa <- merge(age_qa, length_qa[, .(YEAR, BootESS_LEN = BootESS)], by = "YEAR", all.x = TRUE)
+    age_qa[, `:=`(
+      AGE_ESS_RATIO     = BootESS_AGE / BootESS_AGE_VR,
+      DEFF_AGE_REALIZED = data.table::fifelse(
+        NSAMP_AGE > 0 & !is.na(BootESS_AGE) & BootESS_AGE > 0,
+        NSAMP_AGE / BootESS_AGE,
+        NA_real_
+      ),
+      AGE_TO_LEN_ESS    = data.table::fifelse(
+        !is.na(BootESS_AGE) & !is.na(BootESS_LEN) & BootESS_LEN > 0,
+        BootESS_AGE / BootESS_LEN,
+        NA_real_
+      )
+    )]
+    age_qa[, BOTTLENECK := data.table::fcase(
+      is.na(AGE_TO_LEN_ESS),   NA_character_,
+      AGE_TO_LEN_ESS < 0.50,   "OTOLITH_SAMPLING",
+      AGE_TO_LEN_ESS > 0.90,   "LENGTH_CLUSTERING",
+      default = "BALANCED"
+    )]
+
+    build_age_flags <- function(dt) {
+      n <- nrow(dt)
+      out <- character(n)
+      for (i in seq_len(n)) {
+        fl <- character(0)
+        if (!is.na(dt$ALK_METHOD[i]) && dt$ALK_METHOD[i] != "annual") {
+          fl <- c(fl, paste0("BORROWED_ALK(", dt$ALK_METHOD[i], ")"))
+        }
+        if (!is.na(dt$ALK_EXACT_COV[i]) && dt$ALK_EXACT_COV[i] < 0.85) {
+          fl <- c(fl, "LOW_EXACT_ALK(<85%)")
+        }
+        if (!is.na(dt$AGE_ESS_RATIO[i]) && (dt$AGE_ESS_RATIO[i] < 0.65 || dt$AGE_ESS_RATIO[i] > 1.40)) {
+          fl <- c(fl, "AGE_HM_VR_DIVERGENCE")
+        }
+        if (!is.na(dt$BootESS_AGE_MC_CV[i]) && dt$BootESS_AGE_MC_CV[i] > 0.10) {
+          fl <- c(fl, "HIGH_MC_NOISE(CV>10%)")
+        }
+        if (!is.na(dt$MAX_ABS_BIAS[i]) && dt$MAX_ABS_BIAS[i] > 0.02) {
+          fl <- c(fl, "AGE_BOOT_BIAS(>0.02)")
+        }
+        out[i] <- if (length(fl) == 0L) "OK" else paste(fl, collapse = "; ")
+      }
+      out
+    }
+    age_qa[, QA_FLAG := build_age_flags(age_qa)]
+    data.table::setcolorder(
+      age_qa,
+      c("YEAR", "ALK_METHOD", "NSAMP_AGE", "NHAUL_AGE", "NVESSEL_AGE", "ALK_EXACT_COV",
+        "BootESS_AGE", "BootESS_AGE_VR", "AGE_ESS_RATIO", "BootESS_AGE_MC_CV",
+        "DEFF_AGE_REALIZED", "BootESS_LEN", "AGE_TO_LEN_ESS", "BOTTLENECK",
+        "MEAN_AGE", "BOOT_MEAN_AGE", "MAX_ABS_BIAS", "QA_FLAG")
+    )
+    data.table::setorder(age_qa, YEAR)
+  }
+
+  structure(
+    list(
+      length_qa      = length_qa,
+      gear_length_qa = gear_length_qa,
+      age_qa         = age_qa
+    ),
+    class = c("fma_diagnostics", "list")
   )
 }

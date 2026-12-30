@@ -12,9 +12,10 @@ assign_avewt_inplace(dt, avwt)
 \item{avwt}{Named list of lookup tables returned by \code{\link[=build_avewt_hierarchy]{build_avewt_hierarchy()}}.}
 }
 \value{
-Modified \code{data.table} \code{dt} with column \code{AVEWT} added in-place.
+Modified \code{data.table} \code{dt} with columns \code{AVEWT} and \code{AVEWT_TIER} added in-place.
 }
 \description{
-Populates column \code{AVEWT} (\code{kg / fish}) on \code{dt} using a consistent gear-first
-fallback hierarchy: \code{YAGM -> YGM -> YGQ -> YAM -> YAQ -> YG -> Y}.
+Populates columns \code{AVEWT} (\code{kg / fish}) and \code{AVEWT_TIER} (\code{1L}--\code{7L})
+on \code{dt} using a consistent gear-first fallback hierarchy:
+\code{1 = YAGM}, \code{2 = YGM}, \code{3 = YGQ}, \code{4 = YAM}, \code{5 = YAQ}, \code{6 = YG}, \code{7 = Y}.
 }

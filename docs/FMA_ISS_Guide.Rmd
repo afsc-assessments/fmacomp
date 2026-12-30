@@ -450,9 +450,10 @@ FMA_ISS(
 Separating database SQL execution from mathematical estimation allows unit testing, cached sensitivity runs, and compiled C speed:
 
 * `fma_pull_data(...)`: Executes all era-bounded, server-aggregated SQL queries once and returns a reusable `fma_raw_data` object.
+* `fma_diagnose(comp)`: Extracts annual and gear-specific stock assessment QA tables (`length_qa`, `gear_length_qa`, `age_qa`) with automated `QA_FLAG` screening across all six diagnostic families.
 * `compute_catch_compositions(...)`: Pure in-memory `data.table` estimator accepting `all_length_dt`, `catch_dt`, `avwt_tables`, and optional `age_dt`.
 * `C_run_three_stage_bootstrap` (`src/bootstrap_kernel.c`) & `run_bootstrap_csr_r()`: Flat Compressed Sparse Row (CSR) single-pass 3-stage bootstrap engine in compiled C (`<Rmath.h>`) with automatic bit-equivalent pure-R fallback.
-* `build_avewt_hierarchy(haul_dt)` & `assign_avewt_inplace(dt, avwt)`: Builds haul-deduplicated 7-level average-weight tables and imputes `AVEWT` without table copies.
+* `build_avewt_hierarchy(haul_dt)` & `assign_avewt_inplace(dt, avwt)`: Builds haul-deduplicated 7-level average-weight tables and imputes `AVEWT` plus tier index `AVEWT_TIER` (`1L`--`7L`) without table copies.
 * `fuzzy_dates_dt(length_data, fish_ticket, ndays = 7L)`: $O(N \log M)$ rolling nearest-date join (`roll = "nearest"`) matching port deliveries to fish tickets within $\pm \text{ndays}$.
 * `map_to_len_bins(lengths, len_bins)`: Vectorized `findInterval()` bin mapper matching `BIN_LEN_DATA.r` minus/plus tail semantics.
 * `prepare_age_records(...)` & `project_alk_age_compositions(...)`: Harmonizes domestic/foreign age records and performs hierarchical ALK projection.
@@ -467,17 +468,22 @@ When `AGE = FALSE`, the function returns `list(LF_single, LF_by_gear)` (with `at
    * `FREQ` (`num`): Catch-weighted proportion summing to `1.0` within each `YEAR` (or `YEAR × GEAR`).
    * `BootESS` (`num`): 3-stage McAllister--Ianelli Harmonic Mean Input Sample Size ($\widehat{\text{ISS}}_{\text{HM}}$).
    * `BootESS_VR` (`num`): 3-stage Multinomial Variance-Ratio ISS ($\widehat{\text{ISS}}_{\text{VR}}$).
+   * `BootESS_MC_CV` (`num`): Delta-method Monte Carlo coefficient of variation of `BootESS` across the $B$ replicates.
    * `NSAMP` (`num`): Raw count of measured fish in retained strata.
    * `NHAUL`, `NVESSEL`, `NSTRATA` (`int`): Unique sampled hauls/offloads, vessels, and `AREA2_MONTH_GEAR` strata.
+   * `BOOT_MEAN`, `BOOT_SD`, `CI_LO`, `CI_HI` (`num`): Bin-level bootstrap mean, standard deviation, and 95% (`2.5%`--`97.5%`) percentile envelope across replicates.
 2. **`age_single` (`[[3]]`)** & **`age_by_gear` (`[[4]]`)**:
    * `YEAR` (`int`), `GEAR` (`chr`, in `age_by_gear`), `SEX` (`chr`, if `SEX = TRUE`), `AGE` (`int`, `min_age:max_age`)
    * `FREQ` (`num`): Catch-weighted marginal age proportion summing to `1.0` within each `YEAR` (or `YEAR × GEAR`).
    * `NSAMP_AGE`, `NHAUL_AGE`, `NVESSEL_AGE` (`int`): Aged otolith count, unique age hauls/offloads, and unique age vessels.
    * `ALK_EXACT_COV` (`num`, in unsexed `age_single`): Proportion of catch length distribution matched at exact 1-cm ALK resolution prior to coarse-bin fallback (`NA` for `"ialk"`).
    * `ALK_METHOD` (`chr`): Estimation method used for that year (`"annual"`, `"ialk"`, or `"pool"`).
-   * `BootESS`, `BootESS_VR` (`num`): Coupled 3-stage length + 3-stage ALK bootstrap Input Sample Sizes.
+   * `BootESS`, `BootESS_VR`, `BootESS_MC_CV` (`num`): Coupled 3-stage length + 3-stage ALK bootstrap Input Sample Sizes and Monte Carlo CV.
+   * `BOOT_MEAN`, `BOOT_SD`, `CI_LO`, `CI_HI` (`num`): Age-bin bootstrap mean, SD, and 95% percentile envelope.
 3. **`catch_coverage` (`[[5]]`)**:
    * `YEAR`, `TOTAL_CATCH_TONS`, `COVERED_CATCH_PROP` (fraction of annual Blend catch numbers in retained `YAGM_SFREQ >= min_lengths` strata), `N_STRATA_KEPT`, `N_STRATA_H1`, `N_STRATA_V1`, `CATCH_PROP_IN_H1`, `CATCH_PROP_IN_V1`.
+   * `AVEWT_EXACT_PROP`, `AVEWT_GEAR_PROP` (`num`): Share of annual Blend catch tonnage converted to fish numbers using exact stratum `YAGM` average weights (Tier 1) vs. gear-consistent weights (Tiers `1, 2, 3, 6`).
+   * `MEAN_LEN_WT`, `MEAN_LEN_RAW`, `MEAN_LEN_SHIFT`, `TVD_WT` (`num`): Catch-weighted vs. unweighted raw mean length (cm), signed shift ($\bar{L}_{\text{wt}} - \bar{L}_{\text{raw}}$), and Total Variation Distance ($\frac{1}{2}\sum_k |\hat{p}_k^{\text{wt}} - \hat{p}_k^{\text{raw}}|$).
 4. **`borrowed_deff` (`[[6]]`)**:
    * `YEAR`, `GEAR`, `AREA2`, `MONTH`, `YAGM_NHAUL`, `YAGM_NVESSEL`, `DEFF_BORROW` (borrowed cluster design effect $\hat{d}_{\text{borrow}}(s)$).
 
@@ -925,7 +931,9 @@ par(op2)
 
 # Assessment QA & Diagnostic Guide
 
-## Interpreting `BootESS` vs. `BootESS_VR`
+`fmacomp` embeds six stock-assessment quality assurance (QA) diagnostics directly into its output tables and summarizes them in one call via **`fma_diagnose(comp)`** (`$length_qa`, `$gear_length_qa`, and `$age_qa`). Together, these diagnostics verify statistical convergence, identify whether precision is limited by vessel clustering or otolith sample size, audit catch-weighting leverage, and flag cohort-smearing or bootstrap bias before Stock Synthesis (`SS3`) `.dat` files are finalized.
+
+## 1. Harmonic-Mean vs. Variance-Ratio Consistency (`BootESS` vs. `BootESS_VR`)
 
 `FMA_ISS()` reports two effective sample size metrics side by side on every length and age output table: the **McAllister--Ianelli Harmonic Mean (`BootESS`)** and the **Multinomial Variance-Ratio (`BootESS_VR`)**:
 
@@ -937,7 +945,7 @@ Because $f(p) = p(1 - p)$ is strictly concave, exact algebra across the $B$ boot
 
 $$\frac{1}{B}\sum_{b=1}^B \sum_{k=1}^K \hat{p}_k^{(b)}\!\left(1 - \hat{p}_k^{(b)}\right) = \sum_{k=1}^K \bar{p}_k(1 - \bar{p}_k) - \frac{B - 1}{B}\sum_{k=1}^K \widehat{\text{Var}}_B(\hat{p}_k)$$
 
-Consequently, whenever bootstrap bias is negligible ($\bar{\mathbf{p}} \approx \hat{\mathbf{p}}$) and replicate diversity is stable across draws, the two estimators satisfy the baseline finite-sample relationship:
+Consequently, whenever bootstrap bias is negligible ($\bar{\mathbf{p}} \approx \hat{\mathbf{p}}$) and replicate diversity is stable across draws, the two estimators satisfy:
 
 $$\text{BootESS} \approx \text{BootESS\_VR} - 1$$
 
@@ -945,49 +953,250 @@ $$\text{BootESS} \approx \text{BootESS\_VR} - 1$$
 * **Moderately sampled years (`ESS` between `15` and `50`)**: Expect **`10%--20%`** separation.
 * **Sparse or heavily clustered years (`ESS < 10`)**: Finite-sample mechanics alone produce a **`20%--40%`** offset, and school clustering widens the gap further.
 
-### Diagnostic Interpretation of `BootESS / BootESS_VR`
-
-| Observed Pattern | Statistical Cause | Recommended Data Check |
+| Observed `ESS_RATIO = BootESS / BootESS_VR` | Statistical Cause | Recommended Data Check |
 | :--- | :--- | :--- |
-| **`BootESS` within ~10% of `BootESS_VR`** *(Ratio `0.85 -- 1.05`)* | Replicates are symmetric around $\hat{\mathbf{p}}$ with stable multinomial spread across bins; standard multinomial or Dirichlet-Multinomial likelihood assumptions hold cleanly. | Normal well-sampled fishery year; no intervention needed. |
-| **`BootESS` much smaller than `BootESS_VR`** *(Ratio `< 0.60`)* | **1. Strong vessel/school clustering:** Replicates drawing only 1--2 narrow-mode vessels simultaneously spike squared error $\|\hat{\mathbf{p}}^{(b)} - \hat{\mathbf{p}}\|^2$ **and** shrink replicate diversity $\sum_k \hat{p}_k^{(b)}(1 - \hat{p}_k^{(b)})$, pulling the harmonic mean down.<br>**2. Nonlinear estimation bias ($\bar{\mathbf{p}} \ne \hat{\mathbf{p}}$):** `BootESS` penalizes **total MSE** ($\text{Var} + \text{Bias}^2$) around the actual $\hat{\mathbf{p}}$ passed to SS3, whereas `BootESS_VR` only measures variance around the bootstrap mean $\bar{\mathbf{p}}$. | Inspect `NVESSEL`, `borrowed_deff$DEFF_BORROW`, `CATCH_PROP_IN_H1`, and (for ages) `NSAMP_AGE` and `ALK_EXACT_COV`. Consider coarser `len_bins` if 1-cm bins are ultra-sparse. |
-| **`BootESS` larger than `BootESS_VR`** *(Ratio `> 1.15`, less common)* | **Single-bin / dominant-cohort spike:** Point estimate $\hat{\mathbf{p}}$ concentrates $>80\text{--}90\%$ of catch in 1--2 bins (e.g., an extreme recruitment pulse or low plus-group), making $\sum_k \hat{p}_k(1 - \hat{p}_k)$ very small except in outlier replicates that spread mass into neighboring bins. | Check whether 1--2 length/age bins hold almost all catch or whether `max_age` is pooling too aggressively. |
+| **`0.85 -- 1.05`** *(within ~10%)* | Replicates are symmetric around $\hat{\mathbf{p}}$ with stable multinomial spread across bins; standard multinomial or Dirichlet-Multinomial likelihood assumptions hold cleanly. | Normal well-sampled fishery year; no intervention needed. |
+| **`< 0.70`** *(or `< 0.50` severe)* | **1. Strong vessel/school clustering:** Replicates drawing only 1--2 narrow-mode vessels simultaneously spike squared error $\|\hat{\mathbf{p}}^{(b)} - \hat{\mathbf{p}}\|^2$ **and** shrink replicate diversity $\sum_k \hat{p}_k^{(b)}(1 - \hat{p}_k^{(b)})$, pulling the harmonic mean down.<br>**2. Nonlinear estimation bias ($\bar{\mathbf{p}} \ne \hat{\mathbf{p}}$):** `BootESS` penalizes **total MSE** ($\text{Var} + \text{Bias}^2$) around $\hat{\mathbf{p}}$, whereas `BootESS_VR` only measures variance around $\bar{\mathbf{p}}$. | Inspect `MAX_ABS_BIAS`, `NVESSEL`, `borrowed_deff$DEFF_BORROW`, `CATCH_PROP_IN_V1`, and (for ages) `NSAMP_AGE` and `ALK_EXACT_COV`. Consider coarser `len_bins` if 1-cm bins are ultra-sparse. |
+| **`> 1.15`** *(less common)* | **Single-bin / dominant-cohort spike:** Point estimate $\hat{\mathbf{p}}$ concentrates $>80\text{--}90\%$ of catch in 1--2 bins (e.g., an extreme recruitment pulse or low plus-group), making $\sum_k \hat{p}_k(1 - \hat{p}_k)$ very small except in outlier replicates that spread mass into neighboring bins. | Check whether 1--2 length/age bins hold almost all catch or whether `max_age` is pooling too aggressively. |
 
 <div class="callout-box">
-**Stock Synthesis `Nsamp` Recommendation:** Use **`BootESS`** as the primary Stock Synthesis `Nsamp` input—matching the Stewart & Hamel (2014) and AFSC `afscISS` harmonic-mean convention—because it properly down-weights years affected by either severe school clustering or nonlinear catch-ratio / ALK bias relative to $\hat{\mathbf{p}}$. Use `ESS_RATIO = BootESS / BootESS_VR` (`< 0.5`) alongside `catch_coverage` as an automated QA screen.
+**Stock Synthesis `Nsamp` Recommendation:** Use **`BootESS`** as the primary Stock Synthesis `Nsamp` input—matching the Stewart & Hamel (2014) and AFSC `afscISS` harmonic-mean convention—because it properly down-weights years affected by either severe school clustering or nonlinear catch-ratio / ALK bias relative to $\hat{\mathbf{p}}$.
 </div>
 
-## Pipeline QA Checklist & Automated Screening Snippet
+## 2. Realized Cluster Design Effect (`DEFF_REALIZED`) & Effective Fish per Haul (`ESS_PER_HAUL`)
 
-| Diagnostic Table & Column | Target / Healthy Range | Warning Flag & Action |
+To contextualize `BootESS` against raw observer effort (`NSAMP` measured fish across `NHAUL` hauls) and historic AFSC `Nsamp = NHAUL` rules of thumb, `fma_diagnose()` computes two scale-free efficiency ratios (Pennington & Vølstad 1994; Stewart & Hamel 2014):
+
+$$\widehat{\text{DEFF}}_{\text{realized}} = \frac{\text{NSAMP}}{\text{BootESS}}, \qquad \text{ESS\_PER\_HAUL} = \frac{\text{BootESS}}{\text{NHAUL}}$$
+
+* **`DEFF_REALIZED` (`1` to `3`)**: Near-independent fish sampling (rare in commercial fisheries; occurs only when fish lengths are well-mixed across vessels and strata).
+* **`DEFF_REALIZED` (`5` to `25`)**: Typical North Pacific groundfish range for trawl, longline, and pot fleets where 20--100 fish are measured per haul from size-sorted schools.
+* **`DEFF_REALIZED > 50` (or `ESS_PER_HAUL < 1.0`)**: Either (a) vessels targeted sharply distinct size cohorts, or (b) **unequal catch-expansion leverage** occurred—e.g., a large Blend/CAS catch stratum (`YAGM_TNUM`) was represented by only 1--2 observer hauls, causing Kish's unequal-weighting effect ($1 + \text{CV}^2(w)$) to dominate total variance even if other strata had hundreds of hauls.
+* **`ESS_PER_HAUL` (`2` to `8` independent fish/haul)**: Classic empirical range reported by Stewart & Hamel (2014) for West Coast and Alaska groundfish fisheries. Plotting `ESS_PER_HAUL` over time immediately exposes structural shifts in observer deployment (such as the 2013 North Pacific Observer Program restructuring).
+
+## 3. Age-vs-Length Precision Bottleneck (`AGE_TO_LEN_ESS = BootESS_AGE / BootESS_LEN`)
+
+Marginal ALK age compositions propagate variance from **two coupled stages**: Stage 1 catch-weighted length composition variance ($\widehat{\mathbf{p}}_L$) and Stage 2 conditional age-at-length variance ($\widehat{P}(A \mid L)$). Comparing `BootESS_AGE` to `BootESS_LEN` (`AGE_TO_LEN_ESS` and `BOTTLENECK` in `fma_diagnose(comp)$age_qa`) tells assessment authors and ageing labs exactly which stage limits precision:
+
+* **`AGE_TO_LEN_ESS < 0.50` (`BOTTLENECK = "OTOLITH_SAMPLING"`)**: Stage-2 otolith sample size or haul clustering of aged specimens is the primary bottleneck. Reading additional archived otoliths for those years will substantially increase `BootESS_AGE`.
+* **`0.50 <= AGE_TO_LEN_ESS <= 0.90` (`BOTTLENECK = "BALANCED"`)**: Length and otolith sampling effort are well balanced.
+* **`AGE_TO_LEN_ESS > 0.90` (`BOTTLENECK = "LENGTH_CLUSTERING"`)**: Stage-1 vessel/haul clustering of fishery lengths is the binding ceiling; aging more otoliths yields minimal gain in `BootESS_AGE`. Note that `AGE_TO_LEN_ESS > 1.0` (`BootESS_AGE` slightly exceeding `BootESS_LEN`) can legitimately occur when fine 1-cm length bins have noisy bin-to-bin jitter that averages out when projected across overlapping von Bertalanffy ages!
+
+## 4. Cohort-Tracking Bubble Plot (`YEAR × AGE` by `ALK_METHOD`) & Mean Trajectories
+
+Before writing `age_single` into an SS3 `.dat` file, plot `FREQ` across `YEAR × AGE` with bubble area $\propto \hat{p}_{y,a}$ and fill color mapped to `ALK_METHOD` (`"annual"`, `"ialk"`, `"pool"`):
+
+* **Diagonal Ridges (`YEAR - AGE = cohort`)**: Strong year classes should track cleanly along $45^\circ$ diagonals across consecutive years—including across unaged gap years bridged by `alk_borrow = "ialk"`.
+* **Vertical Smearing Warning**: If an unaged year estimated with `alk_borrow = "pool"` displays bubbles aligned horizontally with adjacent years' ages rather than shifted diagonally by $+1$ year, switch that stock to `alk_borrow = "ialk"` or `"none"`.
+* **Mean Size & Age Continuity (`MEAN_LEN_WT`, `MEAN_AGE`)**: Sudden single-year jumps in `MEAN_LEN_WT` or `MEAN_AGE` that are not accompanied by a recruiting cohort pulse typically indicate a missing seasonal/gear stratum (`COVERED_CATCH_PROP` drop).
+
+## 5. Monte Carlo Convergence Precision (`BootESS_MC_CV`)
+
+Because $\widehat{\text{BootESS}} = \bar{z}^{-1}$ is the reciprocal of the sample mean of $z_b = \frac{\sum_k (\hat{p}_k^{(b)} - \hat{p}_k)^2}{\sum_k \hat{p}_k^{(b)}(1 - \hat{p}_k^{(b)})}$ across $B$ bootstrap draws, `calc_iss_from_replicates()` computes its exact first-order Delta-method Monte Carlo coefficient of variation (`BootESS_MC_CV`):
+
+$$\text{CV}_{\text{MC}}\!\left(\widehat{\text{BootESS}}\right) = \frac{\widehat{\text{SE}}_{\text{MC}}(\widehat{\text{BootESS}})}{\widehat{\text{BootESS}}} \approx \frac{s_z}{\bar{z}\sqrt{B_{\text{valid}}}}$$
+
+* **`BootESS_MC_CV <= 0.05` (`<= 5%`)**: Default `boot_n = 500L` typically achieves `3%--4%` Monte Carlo CV, meaning a `BootESS` of `100` has a 95% simulation precision of roughly $\pm 7$ (`[93, 107]`).
+* **`BootESS_MC_CV > 0.10` (`HIGH_MC_NOISE(CV>10%)`)**: Heavy-tailed cluster draws (e.g., 1 outlier vessel carrying a distinct size mode) inflated $s_z/\bar{z}$. Re-run `FMA_ISS(raw_data = ..., boot_n = 2000L)`—which takes only seconds with the compiled C kernel—to lock down final assessment `Nsamp` values.
+
+## 6. Catch-Weighting Shift (`MEAN_LEN_SHIFT`, `TVD_WT`) & `AVEWT` Imputation Tier Audit
+
+To verify that expanding observer samples by AKFIN Blend/CAS catch (`WEIGHTX`) corrected rather than distorted raw observer proportions ($\hat{p}_k^{\text{raw}} = \text{SUM\_FREQUENCY}_k / \sum \text{SUM\_FREQUENCY}$), `catch_coverage` records both the signed mean-length shift and the **Total Variation Distance (`TVD_WT`)** bounded on $[0, 1]$:
+
+$$\Delta \bar{L}_y = \bar{L}_{y,\text{wt}} - \bar{L}_{y,\text{raw}}, \qquad \text{TVD}_{\text{wt},y} = \frac{1}{2}\sum_{k=1}^K \left|\hat{p}_{y,k}^{\text{wt}} - \hat{p}_{y,k}^{\text{raw}}\right|$$
+
+Alongside composition shift, `assign_avewt_inplace()` tracks which of the 7 hierarchical average-weight tiers (`1 = YAGM`, `2 = YGM`, `3 = YGQ`, `4 = YAM`, `5 = YAQ`, `6 = YG`, `7 = Y`) converted each Blend/CAS catch record from metric tons (`TONS`) to fish numbers (`NUMBER`):
+
+* **`AVEWT_EXACT_PROP`**: Fraction of annual catch tonnage matched at exact `YEAR × AREA2 × GEAR × MONTH` (Tier 1).
+* **`AVEWT_GEAR_PROP`**: Fraction of annual catch tonnage using **gear-consistent** average fish weights (Tiers `1, 2, 3, 6`) vs. cross-gear fallback (Tiers `4, 5, 7`). If `AVEWT_GEAR_PROP < 0.80` (`CROSS_GEAR_AVEWT(>20%)`), an unobserved gear (e.g., pot catch borrowing trawl fish weights) may over- or under-state its fish numbers (`YAGM_TNUM`).
+
+## 7. Bootstrap Bias vs. Variance Decomposition (`MAX_ABS_BIAS`) & Bin-Level 95% Envelopes
+
+When `boot_ess = TRUE`, every length and age table includes bin-level `BOOT_MEAN` ($\bar{p}_k$), `BOOT_SD`, and 95% percentile bounds `[CI_LO, CI_HI]`, and `fma_diagnose()` summarizes `MAX_ABS_BIAS` $= \max_k |\bar{p}_k - \hat{p}_k|$:
+
+* **`MAX_ABS_BIAS < 0.01`**: Bootstrap replicates are centered squarely on the point estimate $\hat{\mathbf{p}}$; any reduction in `BootESS` reflects pure hierarchical sampling variance.
+* **`MAX_ABS_BIAS > 0.02` (`BOOT_BIAS(>0.02)`)**: Nonlinear ratio-estimator or sparse-ALK/EM small-sample bias shifted $\bar{\mathbf{p}}$ away from $\hat{\mathbf{p}}$ (most common in single-vessel strata or sparse IALK years). Plotting `[CI_LO, CI_HI]` ribbons around `FREQ` immediately pinpoints which length or age bins carry that uncertainty.
+
+## Summary QA Thresholds & Automated `fma_diagnose()` Demonstration
+
+| Diagnostic Metric (`fma_diagnose()`) | Healthy Range | Automated `QA_FLAG` Trigger & Recommended Action |
 | :--- | :--- | :--- |
-| `catch_coverage$COVERED_CATCH_PROP` | `>= 0.80` (`80%+` of Blend catch in kept strata) | `< 0.60`: Major catch strata fell below `min_lengths`; test lowering `min_lengths` (e.g., `10L` or `5L`). |
-| `catch_coverage$CATCH_PROP_IN_V1` | `<= 0.20` (`< 20%` of catch in single-vessel strata) | `> 0.35`: High reliance on Option A borrowed `DEFF_BORROW`; verify `borrowed_deff` values are reasonable. |
-| `length_single` / `age_single`: `BootESS / BootESS_VR` | `0.75 -- 1.05` | `< 0.50`: Severe intra-vessel clustering or sparse-bin leverage; inspect `NVESSEL` and bin width. |
-| `age_single$ALK_EXACT_COV` *(annual / pool)* | `>= 0.85` (`85%+` matched at exact 1-cm ALK) | `< 0.65`: Many catch lengths relied on 5-cm coarse fallback; check `NSAMP_AGE` or consider `alk_borrow = "ialk"`. |
+| `COVERED_CATCH_PROP` | `>= 0.80` | `< 0.70` (`LOW_CATCH_COV`): Lower `min_lengths` (e.g., `10L`) or inspect un-sampled seasonal/area catch. |
+| `AVEWT_GEAR_PROP` | `>= 0.90` | `< 0.80` (`CROSS_GEAR_AVEWT`): $>20\%$ of catch tonnage borrowed cross-gear `AVEWT` (Tiers 4/5/7). |
+| `ESS_RATIO` / `AGE_ESS_RATIO` | `0.75 -- 1.05` | `< 0.70` or `> 1.35` (`ESS_HM_VR_DIVERGENCE`): Severe school clustering or dominant single-bin leverage. |
+| `DEFF_REALIZED` & `ESS_PER_HAUL` | `DEFF 5--25`; `2--8`/haul | `DEFF > 50` or `ESS_PER_HAUL < 1`: Strong vessel clustering or high catch weight on 1--2 hauls. |
+| `AGE_TO_LEN_ESS` (`BOTTLENECK`) | `0.50 -- 0.90` (`BALANCED`) | `< 0.50` (`OTOLITH_SAMPLING`): Age more otoliths; `> 0.90` (`LENGTH_CLUSTERING`): Length clustering dominates. |
+| `BootESS_MC_CV` | `<= 0.05` (`<= 5%`) | `> 0.10` (`HIGH_MC_NOISE`): Increase `boot_n` from `500L` to `1000L`--`2000L`. |
+| `TVD_WT` & `MEAN_LEN_SHIFT` | Context check | `TVD_WT > 0.15`: Large catch-reweighting correction; verify high-tonnage strata have adequate `NHAUL`. |
+| `MAX_ABS_BIAS` | `< 0.01` | `> 0.02` (`BOOT_BIAS`): Small-sample nonlinear ratio/ALK bias; inspect `[CI_LO, CI_HI]` bin envelopes. |
 
-```{r qa-screening-demo}
-# One-step annual QA summary combining coverage, clustering, and ESS ratio flags:
-qa_len <- unique(demo_out$length_single[, .(
-  YEAR, NSAMP, NHAUL, NVESSEL,
-  BootESS    = round(BootESS, 1),
-  BootESS_VR = round(BootESS_VR, 1),
-  ESS_RATIO  = round(BootESS / BootESS_VR, 2)
-)])
-qa_summary <- merge(
-  qa_len,
-  demo_out$catch_coverage[, .(
-    YEAR,
-    COVERED_CATCH = round(COVERED_CATCH_PROP, 3),
-    V1_CATCH_PROP = round(CATCH_PROP_IN_V1, 3)
+```{r qa-diagnose-demo}
+# One-line comprehensive QA diagnostic extraction via exported `fma_diagnose()`:
+diag_demo <- fma_diagnose(demo_out)
+
+knitr::kable(
+  diag_demo$length_qa[, .(
+    YEAR, NSAMP, NHAUL,
+    BootESS    = round(BootESS, 1),
+    ESS_RATIO  = round(ESS_RATIO, 2),
+    MC_CV      = round(BootESS_MC_CV, 3),
+    DEFF       = round(DEFF_REALIZED, 1),
+    ESS_Haul   = round(ESS_PER_HAUL, 2),
+    COV_PROP   = round(COVERED_CATCH_PROP, 2),
+    GEAR_WT    = round(AVEWT_GEAR_PROP, 2),
+    LEN_SHIFT  = round(MEAN_LEN_SHIFT, 2),
+    TVD_WT     = round(TVD_WT, 3),
+    MAX_BIAS   = round(MAX_ABS_BIAS, 4),
+    QA_FLAG
   )],
-  by = "YEAR"
+  caption = "fma_diagnose(demo_out)$length_qa: Annual Length QA Table Across Homogeneous (2022), Clustered (2023), and Sparse/H=1 (2024) Regimes"
 )
-qa_summary[, QA_FLAG := fifelse(
-  ESS_RATIO < 0.60 | COVERED_CATCH < 0.75 | V1_CATCH_PROP > 0.35,
-  "CHECK_CLUSTERING_OR_COVERAGE", "OK"
-)]
-knitr::kable(qa_summary, caption = "Automated Annual QA Diagnostic Summary on Synthetic Fishery Run")
+
+knitr::kable(
+  diag_demo$age_qa[, .(
+    YEAR, ALK_METHOD, NSAMP_AGE,
+    ALK_COV        = round(ALK_EXACT_COV, 3),
+    BootESS_AGE    = round(BootESS_AGE, 1),
+    AGE_ESS_RATIO  = round(AGE_ESS_RATIO, 2),
+    MC_CV          = round(BootESS_AGE_MC_CV, 3),
+    BootESS_LEN    = round(BootESS_LEN, 1),
+    AGE_TO_LEN_ESS = round(AGE_TO_LEN_ESS, 2),
+    BOTTLENECK,
+    MEAN_AGE       = round(MEAN_AGE, 2),
+    MAX_BIAS       = round(MAX_ABS_BIAS, 4),
+    QA_FLAG
+  )],
+  caption = "fma_diagnose(demo_out)$age_qa: Annual Coupled ALK Age QA & Stage-1 vs. Stage-2 Bottleneck Classification"
+)
+
+# Also inspect age_qa on the unaged-2023 IALK cohort-shift run (`res_ialk`):
+diag_ialk <- fma_diagnose(res_ialk)
+knitr::kable(
+  diag_ialk$age_qa[, .(
+    YEAR, ALK_METHOD, NSAMP_AGE,
+    BootESS_AGE    = round(BootESS_AGE, 1),
+    BootESS_LEN    = round(BootESS_LEN, 1),
+    AGE_TO_LEN_ESS = round(AGE_TO_LEN_ESS, 2),
+    BOTTLENECK,
+    MEAN_AGE       = round(MEAN_AGE, 2),
+    MAX_BIAS       = round(MAX_ABS_BIAS, 4),
+    QA_FLAG
+  )],
+  caption = "fma_diagnose(res_ialk)$age_qa: Automatic Tagging of Unaged Borrowed-ALK Years (`BORROWED_ALK(ialk)`)"
+)
+```
+
+```{r qa-four-panel-plots, fig.height=8.4}
+op_qa <- par(mfrow = c(2, 2), mar = c(4.3, 4.5, 2.9, 1.2))
+
+# Panel A: 2024 Catch-Weighted vs. Raw Observer Length Comp + 95% Bootstrap Envelope
+lf24_wt <- demo_out$length_single[YEAR == 2024 & LENGTH >= 25 & LENGTH <= 92]
+raw24   <- obs_synth[YEAR == 2024, .(RAW_N = sum(SUM_FREQUENCY)), by = .(LENGTH = map_to_len_bins(LENGTH, seq(10.5, 104.5, 1)))]
+raw24[, P_RAW := RAW_N / sum(RAW_N)]
+lf24_cmp <- merge(lf24_wt, raw24[, .(LENGTH, P_RAW)], by = "LENGTH", all.x = TRUE)
+lf24_cmp[is.na(P_RAW), P_RAW := 0.0]
+
+ymax_a <- max(c(lf24_cmp$CI_HI, lf24_cmp$P_RAW), na.rm = TRUE) * 1.18
+plot(
+  NULL, xlim = range(lf24_cmp$LENGTH), ylim = c(0, ymax_a),
+  xlab = "Length Bin (cm)", ylab = "Proportion",
+  main = "A. 2024 Catch-Weighted 95% CI vs. Raw Sample"
+)
+grid(col = "gray88")
+polygon(
+  c(lf24_cmp$LENGTH, rev(lf24_cmp$LENGTH)),
+  c(lf24_cmp$CI_LO, rev(lf24_cmp$CI_HI)),
+  col = adjustcolor("#2b5c8f", alpha.f = 0.22), border = NA
+)
+lines(lf24_cmp$LENGTH, lf24_cmp$P_RAW, col = "#d95f02", lwd = 2.0, lty = 2)
+lines(lf24_cmp$LENGTH, lf24_cmp$FREQ,  col = "#1b365d", lwd = 2.4)
+points(lf24_cmp$LENGTH, lf24_cmp$BOOT_MEAN, pch = 16, cex = 0.45, col = "#2b5c8f")
+cc24 <- diag_demo$length_qa[YEAR == 2024]
+legend(
+  "topright",
+  legend = c(
+    sprintf("Catch-Weighted FREQ + 95%% CI"),
+    sprintf("Raw Unweighted (TVD = %.3f, dL = %+.1f cm)", cc24$TVD_WT, cc24$MEAN_LEN_SHIFT)
+  ),
+  col = c("#1b365d", "#d95f02"), lwd = c(2.4, 2.0), lty = c(1, 2), bty = "n", cex = 0.78
+)
+
+# Panel B: Realized Design Effect (NSAMP / BootESS) & Effective Fish per Haul
+lqa <- diag_demo$length_qa
+bp_b <- barplot(
+  rbind(`DEFF_REALIZED (NSAMP/BootESS)` = lqa$DEFF_REALIZED,
+        `ESS_PER_HAUL (BootESS/NHAUL)`  = lqa$ESS_PER_HAUL),
+  beside = TRUE, names.arg = lqa$YEAR,
+  col = c("#c44e52", "#1b9e77"), border = NA,
+  ylim = c(0, max(c(lqa$DEFF_REALIZED, lqa$ESS_PER_HAUL)) * 1.25),
+  xlab = "Year", ylab = "Ratio",
+  main = "B. Realized Design Effect & ESS per Haul"
+)
+grid(nx = NA, ny = NULL, col = "gray88")
+text(bp_b[1, ], lqa$DEFF_REALIZED, labels = sprintf("%.1f", lqa$DEFF_REALIZED), pos = 3, cex = 0.78, col = "#8b1e24")
+text(bp_b[2, ], lqa$ESS_PER_HAUL,  labels = sprintf("%.1f", lqa$ESS_PER_HAUL),  pos = 3, cex = 0.78, col = "#0f6b4f")
+legend("topright", legend = c("DEFF_REALIZED (lower = less clustered)", "ESS_PER_HAUL (effective fish / haul)"),
+       fill = c("#c44e52", "#1b9e77"), border = NA, bty = "n", cex = 0.78)
+
+# Panel C: Cohort-Tracking Bubble Plot (YEAR x AGE color-coded by ALK_METHOD)
+af_bub <- res_ialk$age_single[FREQ > 0.005]
+col_meth <- ifelse(af_bub$ALK_METHOD == "annual",
+                   adjustcolor("#1b365d", alpha.f = 0.72),
+                   adjustcolor("#1b9e77", alpha.f = 0.78))
+plot(
+  af_bub$YEAR, af_bub$AGE, type = "n",
+  xlim = c(2020.6, 2023.4), ylim = c(1.8, 10.5), xaxt = "n",
+  xlab = "Year", ylab = "Age (years)",
+  main = "C. Cohort Bubble Plot by ALK_METHOD"
+)
+axis(1, at = 2021:2023)
+grid(col = "gray88")
+# Highlight dominant cohort progression (Age 5 in 2021 -> Age 6 -> Age 7 in 2023; Age 5 in 2022 -> Age 7 in 2024)
+segments(2021, 5, 2023, 7, col = "gray55", lty = 3, lwd = 1.6)
+points(
+  af_bub$YEAR, af_bub$AGE,
+  cex = sqrt(af_bub$FREQ) * 7.2,
+  pch = 21, bg = col_meth, col = "#0f172a", lwd = 1.1
+)
+legend(
+  "topleft",
+  legend = c('ALK_METHOD = "annual"', 'ALK_METHOD = "ialk" (0 otoliths)'),
+  pt.bg = c(adjustcolor("#1b365d", 0.72), adjustcolor("#1b9e77", 0.78)),
+  pch = 21, pt.cex = 1.4, bty = "n", cex = 0.78
+)
+
+# Panel D: Length vs. Age BootESS with +/- 2 Monte Carlo SE Error Bars
+aqa <- diag_demo$age_qa
+x_yr <- seq_len(nrow(aqa))
+len_se <- lqa$BootESS * lqa$BootESS_MC_CV
+age_se <- aqa$BootESS_AGE * aqa$BootESS_AGE_MC_CV
+ymax_d <- max(c(lqa$BootESS + 2 * len_se, aqa$BootESS_AGE + 2 * age_se), na.rm = TRUE) * 1.22
+
+plot(
+  x_yr - 0.08, lqa$BootESS, pch = 16, cex = 1.3, col = "#2b5c8f",
+  xlim = c(0.6, nrow(aqa) + 0.4), ylim = c(0, ymax_d), xaxt = "n",
+  xlab = "Year", ylab = "Bootstrap Effective Sample Size (BootESS)",
+  main = "D. Length vs. Age BootESS (+/- 2 MC SE)"
+)
+axis(1, at = x_yr, labels = aqa$YEAR)
+grid(col = "gray88")
+arrows(x_yr - 0.08, pmax(0, lqa$BootESS - 2 * len_se),
+       x_yr - 0.08, lqa$BootESS + 2 * len_se,
+       angle = 90, code = 3, length = 0.05, col = "#2b5c8f", lwd = 2.0)
+points(x_yr + 0.08, aqa$BootESS_AGE, pch = 17, cex = 1.3, col = "#d95f02")
+arrows(x_yr + 0.08, pmax(0, aqa$BootESS_AGE - 2 * age_se),
+       x_yr + 0.08, aqa$BootESS_AGE + 2 * age_se,
+       angle = 90, code = 3, length = 0.05, col = "#d95f02", lwd = 2.0)
+text(x_yr + 0.08, aqa$BootESS_AGE + 2 * age_se,
+     labels = sprintf("Ratio=%.2f\n(%s)", aqa$AGE_TO_LEN_ESS, aqa$BOTTLENECK),
+     pos = 3, cex = 0.68, col = "#7c2d12")
+legend(
+  "topright",
+  legend = c("Length BootESS (+/- 2 MC SE)", "Coupled Age BootESS (+/- 2 MC SE)"),
+  col = c("#2b5c8f", "#d95f02"), pch = c(16, 17), lwd = 2.0, bty = "n", cex = 0.78
+)
+
+par(op_qa)
 ```
 
 ---
@@ -1088,8 +1297,10 @@ SS3_FSH_ACOMP_1FLT <- data.frame(
   check.names = FALSE
 )
 
-# 5. Review QA diagnostics & archive confidential run output safely
-print(pcod_comp$catch_coverage)
+# 5. Review full QA diagnostics & archive confidential run output safely
+pcod_qa <- fma_diagnose(pcod_comp)
+print(pcod_qa$length_qa)
+print(pcod_qa$age_qa)
 saveRDS(pcod_comp, file = "outputs/confidential/bs_pcod_catch_comp_2024.rds")
 
 DBI::dbDisconnect(afsc)

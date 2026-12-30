@@ -22,6 +22,7 @@ remotes::install_github("afsc-assessments/fmacomp")
 - **Annual, Kimura–Chikuni IALK, & Pooled ALK Age Compositions (`AGE = TRUE`)**: Projects unbinned **1-cm** catch-weighted length compositions through a hierarchical observer Age-Length Key, with selectable handling (`alk_borrow` & `min_ages`) for unaged or sparse-age years: omit (`"none"`, default), Kimura–Chikuni / Hoenig–Heisey EM deconvolution (`"ialk"`), or multi-year pooled empirical ALK (`"pool"`).
 - **Compiled C 3-Stage Bootstrap ISS (`boot_ess = TRUE`)**: Flat Compressed Sparse Row (`CSR`) C kernel (`src/bootstrap_kernel.c`) resamples `Vessel -> Haul -> Fish/Otolith` in a single pass and applies Option A centered Dirichlet-Multinomial variance borrowing on single-vessel/single-haul ($V_s = 1 / H_s = 1$) strata to compute McAllister–Ianelli Harmonic Mean (`BootESS`) and Variance-Ratio (`BootESS_VR`) Input Sample Sizes in seconds.
 - **Single-Pull Query Caching (`fma_pull_data()`)**: Pulls era-bounded, pre-aggregated Oracle tables once over VPN so repeated sensitivity runs across `len_bins`, `min_lengths`, `SEX`, or `alk_borrow` run in memory via `FMA_ISS(raw_data = ...)`.
+- **Built-In Assessment QA Diagnostics (`fma_diagnose()`)**: Reports `BootESS` Monte Carlo precision (`BootESS_MC_CV`), bin-level 95% bootstrap envelopes (`CI_LO`, `CI_HI`), realized cluster design effects (`DEFF_REALIZED`, `ESS_PER_HAUL`), age-vs-length bottleneck classification (`AGE_TO_LEN_ESS`), catch-reweighting Total Variation Distance (`TVD_WT`), and `AVEWT` imputation tier shares (`AVEWT_GEAR_PROP`).
 - **Zero-Plaintext Credentials & MSA Confidentiality**: Connects via OS Credential Manager (`keyring`) using `fma_connect_afsc()` and `fma_connect_akfin()`, and provides `fma_screen_summary()` for Magnuson-Stevens Act Rule-of-Three screening.
 
 ## Quick Start
@@ -109,6 +110,11 @@ comp_ialk <- FMA_ISS(
   boot_n      = 500L,
   boot_seed   = 2024L
 )
+
+# 3. Inspect annual & gear-level assessment QA diagnostics (`length_qa`, `age_qa`):
+qa <- fma_diagnose(comp_base)
+print(qa$length_qa)
+print(qa$age_qa)
 ```
 
 ## Documentation

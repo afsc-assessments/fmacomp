@@ -519,5 +519,76 @@ res_from_raw <- FMA_ISS(
 )
 assert_near(res_from_raw$age_single$FREQ, res_opt2$age_single$FREQ, label = "FMA_ISS(raw_data=...) parity")
 
-stopifnot(is.function(FMA_ISS), is.function(fma_pull_data))
+## -----------------------------------------------------------------------------
+## Test 7: Diagnostics 1-6 (`BootESS_MC_CV`, Bin Envelopes, `AVEWT_TIER`,
+##         `TVD_WT` / `MEAN_LEN_SHIFT`, and `fma_diagnose()`)
+## -----------------------------------------------------------------------------
+# 7a. Verify exact Type-7 quantile parity in calc_iss_from_replicates()
+set.seed(1234L)
+P_sim <- matrix(stats::rgamma(10L * 123L, shape = 2.0, rate = 1.0), nrow = 10L, ncol = 123L)
+P_sim <- sweep(P_sim, 2L, colSums(P_sim), "/")
+P_sim[10L, ] <- 0.0
+p_hat_sim <- rowMeans(P_sim)
+iss_sim <- calc_iss_from_replicates(p_hat_sim, P_sim)
+q_ref <- apply(P_sim, 1L, stats::quantile, probs = c(0.025, 0.975), type = 7, names = FALSE)
+assert_near(iss_sim$ci_lo, q_ref[1L, ], tol = 1e-12, label = "Quickselect CI_LO == quantile(0.025)")
+assert_near(iss_sim$ci_hi, q_ref[2L, ], tol = 1e-12, label = "Quickselect CI_HI == quantile(0.975)")
+stopifnot(is.finite(iss_sim$mc_cv), iss_sim$mc_cv > 0)
+
+# 7b. Verify bootstrap columns & invariants on res_opt2 and res_opt2_sex
+for (tbl in list(res_opt2$length_single, res_opt2$length_by_gear, res_opt2$age_single, res_opt2$age_by_gear)) {
+  stopifnot(
+    all(c("BootESS_MC_CV", "BOOT_MEAN", "BOOT_SD", "CI_LO", "CI_HI") %in% names(tbl)),
+    all(is.finite(tbl$BootESS_MC_CV) & tbl$BootESS_MC_CV > 0),
+    all(tbl$CI_LO <= tbl$BOOT_MEAN + 1e-12 & tbl$BOOT_MEAN <= tbl$CI_HI + 1e-12),
+    all(tbl$CI_LO >= -1e-12 & tbl$CI_HI <= 1.0 + 1e-12),
+    all(tbl$BOOT_SD >= 0)
+  )
+}
+assert_near(
+  res_opt2$length_single[, sum(BOOT_MEAN), by = YEAR]$V1,
+  rep(1.0, 3L), tol = 1e-10, label = "Length BOOT_MEAN sums to 1"
+)
+assert_near(
+  res_opt2$age_single[, sum(BOOT_MEAN), by = YEAR]$V1,
+  rep(1.0, 3L), tol = 1e-10, label = "Age BOOT_MEAN sums to 1"
+)
+
+# 7c. Verify catch_coverage Diagnostic 5 columns (AVEWT_TIER & Catch-Weighting Shift)
+cc2 <- res_opt2$catch_coverage
+stopifnot(
+  all(c("AVEWT_EXACT_PROP", "AVEWT_GEAR_PROP", "MEAN_LEN_WT", "MEAN_LEN_RAW",
+        "MEAN_LEN_SHIFT", "TVD_WT") %in% names(cc2)),
+  all(cc2$AVEWT_EXACT_PROP >= 0 & cc2$AVEWT_EXACT_PROP <= cc2$AVEWT_GEAR_PROP + 1e-12),
+  all(cc2$AVEWT_GEAR_PROP <= 1.0 + 1e-12),
+  all(cc2$TVD_WT >= 0 & cc2$TVD_WT <= 1.0)
+)
+assert_near(cc2$MEAN_LEN_WT - cc2$MEAN_LEN_RAW, cc2$MEAN_LEN_SHIFT, tol = 1e-12, label = "MEAN_LEN_SHIFT identity")
+
+# 7d. Verify fma_diagnose() on AGE=TRUE (unsexed & sexed) and AGE=FALSE (2-element list)
+diag_age_unsex <- fma_diagnose(res_opt2)
+diag_age_sex   <- fma_diagnose(res_opt2_sex)
+res_len_only   <- compute_catch_compositions(
+  all_length_dt = ialk_obs, catch_dt = ialk_catch, avwt_tables = ialk_avwt,
+  species = 202, SEX = FALSE, min_lengths = 10L, AGE = FALSE,
+  boot_ess = TRUE, boot_n = 80L, boot_seed = 77L
+)
+diag_len_only  <- fma_diagnose(res_len_only)
+
+stopifnot(
+  inherits(diag_age_unsex, "fma_diagnostics"),
+  nrow(diag_age_unsex$length_qa) == 3L,
+  nrow(diag_age_unsex$age_qa) == 3L,
+  all(diag_age_unsex$length_qa$DEFF_REALIZED > 0),
+  all(diag_age_unsex$length_qa$ESS_PER_HAUL > 0),
+  all(diag_age_unsex$age_qa$BOTTLENECK %in% c("OTOLITH_SAMPLING", "BALANCED", "LENGTH_CLUSTERING")),
+  grepl("BORROWED_ALK\\(ialk\\)", diag_age_unsex$age_qa[YEAR == 2023L, QA_FLAG]),
+  nrow(diag_age_sex$length_qa) == 3L,
+  nrow(diag_age_sex$age_qa) == 3L,
+  is.null(diag_len_only$age_qa),
+  nrow(diag_len_only$length_qa) == 3L
+)
+cat("[PASS] Diagnostics 1-6 (BootESS_MC_CV, 95% CI envelopes, AVEWT tiers, TVD_WT, fma_diagnose) verified.\n")
+
+stopifnot(is.function(FMA_ISS), is.function(fma_pull_data), is.function(fma_diagnose))
 cat("[PASS] All catch-weighted length & age composition mathematical tests passed.\n")
