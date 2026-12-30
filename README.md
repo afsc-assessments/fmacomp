@@ -11,7 +11,7 @@
 ```r
 # Install from GitHub using remotes or pak:
 # install.packages("remotes")
-remotes::install_github("<your-org-or-username>/fmacomp")
+remotes::install_github("afsc-assessments/fmacomp")
 ```
 
 ## Key Features
