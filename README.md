@@ -9,7 +9,7 @@
 ## Installation
 
 ```r
-# Install from GitHub using remotes or pak:
+# Install from GitHub using remotes or pak (requires Rtools on Windows for C bootstrap kernel):
 # install.packages("remotes")
 remotes::install_github("afsc-assessments/fmacomp")
 ```
@@ -19,8 +19,9 @@ remotes::install_github("afsc-assessments/fmacomp")
 - **Unbiased Two-Stage Catch Weighting**: Deduplicates at-sea hauls (`HAUL_UID`) before summing `EXTRAPOLATED_NUMBER` (`NUMB`) and `EXTRAPOLATED_WEIGHT`, eliminating multi-bin haul weighting bias across strata, gears, and eras.
 - **Historical & Modern Port Integration (`PORT = TRUE`)**: Harmonizes Foreign (1977–1990), Domestic At-Sea, and Shoreside Port Eras A–D (`<=1998`, `1999–2007`, `2008–2010`, `>=2011`) using collapsed fish tickets, an $O(N \log M)$ `data.table` rolling nearest-date join (`fuzzy_dates_dt()`), and `norpac_views.atl_landing_mgm_id`.
 - **Configurable `min_lengths` & `len_bins`**: Supports user-specified minimum stratum sample sizes and direct Stock Synthesis length-bin vectors (`seq(0.5, 119.5, 1)`, `seq(4, 109, 3)`, or `NULL` for `1:max_len`).
-- **Annual & By-Gear ALK Age Compositions (`AGE = TRUE`)**: Projects unbinned **1-cm** catch-weighted length compositions through a hierarchical observer Age-Length Key with configurable `min_age` and plus-group `max_age`.
-- **3-Stage Bootstrap ISS (`boot_ess = TRUE`)**: Resamples `Vessel -> Haul -> Fish/Otolith` and applies Option A centered Dirichlet-Multinomial variance borrowing on single-vessel/single-haul ($V_s = 1 / H_s = 1$) strata to compute McAllister–Ianelli Harmonic Mean (`BootESS`) and Variance-Ratio (`BootESS_VR`) Input Sample Sizes.
+- **Annual, Kimura–Chikuni IALK, & Pooled ALK Age Compositions (`AGE = TRUE`)**: Projects unbinned **1-cm** catch-weighted length compositions through a hierarchical observer Age-Length Key, with selectable handling (`alk_borrow` & `min_ages`) for unaged or sparse-age years: omit (`"none"`, default), Kimura–Chikuni / Hoenig–Heisey EM deconvolution (`"ialk"`), or multi-year pooled empirical ALK (`"pool"`).
+- **Compiled C 3-Stage Bootstrap ISS (`boot_ess = TRUE`)**: Flat Compressed Sparse Row (`CSR`) C kernel (`src/bootstrap_kernel.c`) resamples `Vessel -> Haul -> Fish/Otolith` in a single pass and applies Option A centered Dirichlet-Multinomial variance borrowing on single-vessel/single-haul ($V_s = 1 / H_s = 1$) strata to compute McAllister–Ianelli Harmonic Mean (`BootESS`) and Variance-Ratio (`BootESS_VR`) Input Sample Sizes in seconds.
+- **Single-Pull Query Caching (`fma_pull_data()`)**: Pulls era-bounded, pre-aggregated Oracle tables once over VPN so repeated sensitivity runs across `len_bins`, `min_lengths`, `SEX`, or `alk_borrow` run in memory via `FMA_ISS(raw_data = ...)`.
 - **Zero-Plaintext Credentials & MSA Confidentiality**: Connects via OS Credential Manager (`keyring`) using `fma_connect_afsc()` and `fma_connect_akfin()`, and provides `fma_screen_summary()` for Magnuson-Stevens Act Rule-of-Three screening.
 
 ## Quick Start
@@ -57,9 +58,62 @@ DBI::dbDisconnect(afsc)
 DBI::dbDisconnect(akfin)
 ```
 
+## Fast Multi-Run & Sensitivity Workflow (`fma_pull_data()`)
+
+When working over VPN or evaluating multiple binning, sample-size, or ALK configurations, pull the raw tables from Oracle **once** with `fma_pull_data()` and pass `raw_data` into `FMA_ISS()`:
+
+```r
+library(fmacomp)
+Sys.setenv(FMA_DATA_MODE = "confidential")
+
+# Optional: increase Oracle Instant Client fetch buffer over VPN (10 MB)
+afsc  <- fma_connect_afsc(FetchBufferSize = 10485760)
+akfin <- fma_connect_akfin(FetchBufferSize = 10485760)
+
+# 1. Pull from Oracle once:
+pcod_raw <- fma_pull_data(
+  species           = 202,
+  species_catch     = "PCOD",
+  for_species_catch = "PACIFIC COD",
+  sp_area           = "BS",
+  ly                = 2024,
+  PORT              = TRUE,
+  AGE               = TRUE,
+  afsc_con          = afsc,
+  akfin_con         = akfin
+)
+
+DBI::dbDisconnect(afsc)
+DBI::dbDisconnect(akfin)
+
+# 2. Run or test alternative settings in seconds with zero extra DB queries:
+comp_base <- FMA_ISS(
+  raw_data    = pcod_raw,
+  SEX         = FALSE,
+  min_lengths = 10L,
+  len_bins    = seq(0.5, 119.5, 1),
+  AGE         = TRUE,
+  boot_n      = 500L,
+  boot_seed   = 2024L
+)
+
+# Kimura-Chikuni EM Iterated ALK ("ialk") for years with < 25 aged otoliths (including 0):
+comp_ialk <- FMA_ISS(
+  raw_data    = pcod_raw,
+  SEX         = FALSE,
+  min_lengths = 10L,
+  len_bins    = seq(0.5, 119.5, 1),
+  AGE         = TRUE,
+  alk_borrow  = "ialk",
+  min_ages    = 25L,
+  boot_n      = 500L,
+  boot_seed   = 2024L
+)
+```
+
 ## Documentation
 
-- Full HTML technical guide & mathematical specification: [`docs/FMA_ISS_Guide.html`]( https://afsc-assessments.github.io/fmacomp/FMA_ISS_Guide.html) 
+- Full HTML technical guide & mathematical specification: [`docs/FMA_ISS_Guide.html`](https://afsc-assessments.github.io/fmacomp/FMA_ISS_Guide.html) 
 - Confidentiality & credential setup guide: [`SECURITY.md`](SECURITY.md)
 
 ---
