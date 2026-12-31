@@ -15,4 +15,6 @@
 ^Downloads$
 ^outputs$
 ^scripts$
+^es60_nasc$
 ^tests/verify_lockdown\.py$
+^tests/test_es60_nasc\.py$

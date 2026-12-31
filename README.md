@@ -4,6 +4,8 @@
 
 `fmacomp` constructs catch-representative domestic and foreign North Pacific fishery length compositions, optional hierarchical Age-Length Key (ALK) marginal age compositions, and 3-stage hierarchical bootstrap Input Sample Sizes (`BootESS`) for Stock Synthesis (SS3) and related stock assessment models using NOAA/AFSC (`NORPAC` / `OBSINT`) and AKFIN (`COUNCIL`) Oracle databases.
 
+> **Documentation:** [**User's Manual (Operation & Diagnostics)**](https://afsc-assessments.github.io/fmacomp/fmacomp_Users_Manual.html) | [**Technical & Mathematical Guide**](https://afsc-assessments.github.io/fmacomp/FMA_ISS_Guide.html) | [**Security & Credentials (`SECURITY.md`)**](SECURITY.md)
+
 ![Pipeline Schema](docs/age_comp_bootstrap_schema.png)
 
 ## Installation
@@ -119,7 +121,8 @@ print(qa$age_qa)
 
 ## Documentation
 
-- Full HTML technical guide & mathematical specification: [`docs/FMA_ISS_Guide.html`](https://afsc-assessments.github.io/fmacomp/FMA_ISS_Guide.html) 
+- User's Manual (operation, SS3 workflows, & diagnostic interpretation): [`docs/fmacomp_Users_Manual.html`](https://afsc-assessments.github.io/fmacomp/fmacomp_Users_Manual.html)
+- Full HTML technical guide & mathematical specification: [`docs/FMA_ISS_Guide.html`](https://afsc-assessments.github.io/fmacomp/FMA_ISS_Guide.html)
 - Confidentiality & credential setup guide: [`SECURITY.md`](SECURITY.md)
 
 ---
