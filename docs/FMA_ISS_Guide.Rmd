@@ -482,7 +482,7 @@ FMA_ISS(
 Separating database SQL execution from mathematical estimation allows unit testing, cached sensitivity runs, and compiled C speed:
 
 * `fma_pull_data(...)`: Executes all era-bounded, server-aggregated SQL queries once and returns a reusable `fma_raw_data` object.
-* `fma_diagnose(comp)`: Extracts annual and gear-specific stock assessment QA tables (`length_qa`, `gear_length_qa`, `age_qa`) with automated `QA_FLAG` screening across all six diagnostic families.
+* `fma_diagnose(comp)` & `fma_plot_diagnostics(comp, ...)`: Extracts annual, gear-specific, and conditional QA tables (`length_qa`, `gear_length_qa`, `age_qa`, `caal_qa`, `claa_qa`) with automated `QA_FLAG` screening and renders a self-contained **6-panel visual QA dashboard** for any run.
 * `compute_catch_compositions(...)`: Pure in-memory `data.table` estimator accepting `all_length_dt`, `catch_dt`, `avwt_tables`, and optional `age_dt`.
 * `C_run_three_stage_bootstrap` (`src/bootstrap_kernel.c`) & `run_bootstrap_csr_r()`: Flat Compressed Sparse Row (CSR) single-pass 3-stage bootstrap engine in compiled C (`<Rmath.h>`) with automatic bit-equivalent pure-R fallback.
 * `build_avewt_hierarchy(haul_dt)` & `assign_avewt_inplace(dt, avwt)`: Builds haul-deduplicated 7-level average-weight tables and imputes `AVEWT` plus tier index `AVEWT_TIER` (`1L`--`7L`) without table copies.
@@ -498,6 +498,7 @@ When `AGE = FALSE`, the function returns `list(LF_single, LF_by_gear)` (with `at
 1. **`length_single` (`[[1]]`)** & **`length_by_gear` (`[[2]]`)**:
    * `YEAR` (`int`), `GEAR` (`chr`, in `length_by_gear`), `SEX` (`chr`, if `SEX = TRUE`), `LENGTH` (`num`, bin value)
    * `FREQ` (`num`): Catch-weighted proportion summing to `1.0` within each `YEAR` (or `YEAR × GEAR`).
+   * `FREQ_RAW` (`num`): Unweighted raw observer sample proportion summing to `1.0` within each `YEAR` (or `YEAR × GEAR`).
    * `BootESS` (`num`): 3-stage McAllister--Ianelli Harmonic Mean Input Sample Size ($\widehat{\text{ISS}}_{\text{HM}}$).
    * `BootESS_VR` (`num`): 3-stage Multinomial Variance-Ratio ISS ($\widehat{\text{ISS}}_{\text{VR}}$).
    * `BootESS_MC_CV` (`num`): Delta-method Monte Carlo coefficient of variation of `BootESS` across the $B$ replicates.
@@ -1386,8 +1387,12 @@ SS3_FSH_ACOMP_1FLT <- data.frame(
 #   Nsamp = round(caal_wide$BootESS, 2), caal_wide[, -(1:3)], check.names = FALSE
 # )
 
-# 5. Review full QA diagnostics & archive confidential run output safely
-pcod_qa <- fma_diagnose(pcod_comp)
+# 5. Review full QA diagnostics, save 6-panel QA dashboard, & archive confidential output
+pcod_qa <- fma_plot_diagnostics(
+  pcod_comp,
+  title     = "BS Pacific Cod Fishery Composition QA",
+  save_path = "outputs/confidential/bs_pcod_qa_dashboard_2024.png"
+)
 print(pcod_qa$length_qa)
 print(pcod_qa$age_qa)
 saveRDS(pcod_comp, file = "outputs/confidential/bs_pcod_catch_comp_2024.rds")

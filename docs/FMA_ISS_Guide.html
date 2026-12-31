@@ -3143,10 +3143,13 @@ unit testing, cached sensitivity runs, and compiled C speed:</p>
 <li><code>fma_pull_data(...)</code>: Executes all era-bounded,
 server-aggregated SQL queries once and returns a reusable
 <code>fma_raw_data</code> object.</li>
-<li><code>fma_diagnose(comp)</code>: Extracts annual and gear-specific
-stock assessment QA tables (<code>length_qa</code>,
-<code>gear_length_qa</code>, <code>age_qa</code>) with automated
-<code>QA_FLAG</code> screening across all six diagnostic families.</li>
+<li><code>fma_diagnose(comp)</code> &amp;
+<code>fma_plot_diagnostics(comp, ...)</code>: Extracts annual,
+gear-specific, and conditional QA tables (<code>length_qa</code>,
+<code>gear_length_qa</code>, <code>age_qa</code>, <code>caal_qa</code>,
+<code>claa_qa</code>) with automated <code>QA_FLAG</code> screening and
+renders a self-contained <strong>6-panel visual QA dashboard</strong>
+for any run.</li>
 <li><code>compute_catch_compositions(...)</code>: Pure in-memory
 <code>data.table</code> estimator accepting <code>all_length_dt</code>,
 <code>catch_dt</code>, <code>avwt_tables</code>, and optional
@@ -3202,6 +3205,9 @@ legacy code indexing <code>[[1]]</code> and <code>[[2]]</code>. When
 <li><code>FREQ</code> (<code>num</code>): Catch-weighted proportion
 summing to <code>1.0</code> within each <code>YEAR</code> (or
 <code>YEAR × GEAR</code>).</li>
+<li><code>FREQ_RAW</code> (<code>num</code>): Unweighted raw observer
+sample proportion summing to <code>1.0</code> within each
+<code>YEAR</code> (or <code>YEAR × GEAR</code>).</li>
 <li><code>BootESS</code> (<code>num</code>): 3-stage McAllister–Ianelli
 Harmonic Mean Input Sample Size
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mover><mtext mathvariant="normal">ISS</mtext><mo accent="true">̂</mo></mover><mtext mathvariant="normal">HM</mtext></msub><annotation encoding="application/x-tex">\widehat{\text{ISS}}_{\text{HM}}</annotation></semantics></math>).</li>
@@ -5334,14 +5340,18 @@ Template (Single-Fleet &amp; Multi-Gear SS3 Formatting)</h2>
 <span id="cb24-95"><a href="#cb24-95" tabindex="-1"></a><span class="co">#   Nsamp = round(caal_wide$BootESS, 2), caal_wide[, -(1:3)], check.names = FALSE</span></span>
 <span id="cb24-96"><a href="#cb24-96" tabindex="-1"></a><span class="co"># )</span></span>
 <span id="cb24-97"><a href="#cb24-97" tabindex="-1"></a></span>
-<span id="cb24-98"><a href="#cb24-98" tabindex="-1"></a><span class="co"># 5. Review full QA diagnostics &amp; archive confidential run output safely</span></span>
-<span id="cb24-99"><a href="#cb24-99" tabindex="-1"></a>pcod_qa <span class="ot">&lt;-</span> <span class="fu">fma_diagnose</span>(pcod_comp)</span>
-<span id="cb24-100"><a href="#cb24-100" tabindex="-1"></a><span class="fu">print</span>(pcod_qa<span class="sc">$</span>length_qa)</span>
-<span id="cb24-101"><a href="#cb24-101" tabindex="-1"></a><span class="fu">print</span>(pcod_qa<span class="sc">$</span>age_qa)</span>
-<span id="cb24-102"><a href="#cb24-102" tabindex="-1"></a><span class="fu">saveRDS</span>(pcod_comp, <span class="at">file =</span> <span class="st">&quot;outputs/confidential/bs_pcod_catch_comp_2024.rds&quot;</span>)</span>
-<span id="cb24-103"><a href="#cb24-103" tabindex="-1"></a></span>
-<span id="cb24-104"><a href="#cb24-104" tabindex="-1"></a>DBI<span class="sc">::</span><span class="fu">dbDisconnect</span>(afsc)</span>
-<span id="cb24-105"><a href="#cb24-105" tabindex="-1"></a>DBI<span class="sc">::</span><span class="fu">dbDisconnect</span>(akfin)</span></code></pre></div>
+<span id="cb24-98"><a href="#cb24-98" tabindex="-1"></a><span class="co"># 5. Review full QA diagnostics, save 6-panel QA dashboard, &amp; archive confidential output</span></span>
+<span id="cb24-99"><a href="#cb24-99" tabindex="-1"></a>pcod_qa <span class="ot">&lt;-</span> <span class="fu">fma_plot_diagnostics</span>(</span>
+<span id="cb24-100"><a href="#cb24-100" tabindex="-1"></a>  pcod_comp,</span>
+<span id="cb24-101"><a href="#cb24-101" tabindex="-1"></a>  <span class="at">title     =</span> <span class="st">&quot;BS Pacific Cod Fishery Composition QA&quot;</span>,</span>
+<span id="cb24-102"><a href="#cb24-102" tabindex="-1"></a>  <span class="at">save_path =</span> <span class="st">&quot;outputs/confidential/bs_pcod_qa_dashboard_2024.png&quot;</span></span>
+<span id="cb24-103"><a href="#cb24-103" tabindex="-1"></a>)</span>
+<span id="cb24-104"><a href="#cb24-104" tabindex="-1"></a><span class="fu">print</span>(pcod_qa<span class="sc">$</span>length_qa)</span>
+<span id="cb24-105"><a href="#cb24-105" tabindex="-1"></a><span class="fu">print</span>(pcod_qa<span class="sc">$</span>age_qa)</span>
+<span id="cb24-106"><a href="#cb24-106" tabindex="-1"></a><span class="fu">saveRDS</span>(pcod_comp, <span class="at">file =</span> <span class="st">&quot;outputs/confidential/bs_pcod_catch_comp_2024.rds&quot;</span>)</span>
+<span id="cb24-107"><a href="#cb24-107" tabindex="-1"></a></span>
+<span id="cb24-108"><a href="#cb24-108" tabindex="-1"></a>DBI<span class="sc">::</span><span class="fu">dbDisconnect</span>(afsc)</span>
+<span id="cb24-109"><a href="#cb24-109" tabindex="-1"></a>DBI<span class="sc">::</span><span class="fu">dbDisconnect</span>(akfin)</span></code></pre></div>
 <hr />
 </div>
 </div>

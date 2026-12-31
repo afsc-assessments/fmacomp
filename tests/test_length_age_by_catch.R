@@ -695,5 +695,43 @@ stopifnot(
 )
 cat("[PASS] Conditional Age-at-Length (CAAL) & Conditional Length-at-Age (CLAA) + C/R parity verified.\n")
 
-stopifnot(is.function(FMA_ISS), is.function(fma_pull_data), is.function(fma_diagnose))
+## -----------------------------------------------------------------------------
+## Test 9: Self-Contained 6-Panel Visual QA Dashboard (`fma_plot_diagnostics()`)
+##         Across AGE=TRUE (Unsexed & Sexed), AGE=FALSE, boot_ess=FALSE, & PNG/PDF
+## -----------------------------------------------------------------------------
+assert_near(
+  res_cond_both$length_single[, sum(FREQ_RAW), by = YEAR]$V1,
+  rep(1.0, 3L), tol = 1e-12, label = "FREQ_RAW sums to 1 per year"
+)
+
+tmp_png1 <- file.path(tempdir(), "fma_qa_age_unsex.png")
+tmp_png2 <- file.path(tempdir(), "fma_qa_age_sex.png")
+tmp_png3 <- file.path(tempdir(), "fma_qa_len_only.png")
+tmp_pdf4 <- file.path(tempdir(), "fma_qa_noboot.pdf")
+unlink(c(tmp_png1, tmp_png2, tmp_png3, tmp_pdf4))
+
+qa_ret1 <- fma_plot_diagnostics(res_cond_both, title = "Synthetic QA (Unsexed + IALK)", save_path = tmp_png1)
+qa_ret2 <- fma_plot_diagnostics(res_opt2_sex, focus_year = 2022L, age_focus_year = 2023L, save_path = tmp_png2)
+qa_ret3 <- fma_plot_diagnostics(res_len_only, title = "Length-Only QA", save_path = tmp_png3)
+res_noboot <- compute_catch_compositions(
+  all_length_dt = ialk_obs, catch_dt = ialk_catch, avwt_tables = ialk_avwt,
+  species = 202, SEX = FALSE, min_lengths = 10L, AGE = TRUE, age_dt = ialk_ages,
+  boot_ess = FALSE
+)
+qa_ret4 <- fma_plot_diagnostics(res_noboot, save_path = tmp_pdf4)
+
+stopifnot(
+  inherits(qa_ret1, "fma_diagnostics"),
+  inherits(qa_ret2, "fma_diagnostics"),
+  inherits(qa_ret3, "fma_diagnostics"),
+  inherits(qa_ret4, "fma_diagnostics"),
+  file.exists(tmp_png1) && file.info(tmp_png1)$size > 5000,
+  file.exists(tmp_png2) && file.info(tmp_png2)$size > 5000,
+  file.exists(tmp_png3) && file.info(tmp_png3)$size > 5000,
+  file.exists(tmp_pdf4) && file.info(tmp_pdf4)$size > 2000
+)
+unlink(c(tmp_png1, tmp_png2, tmp_png3, tmp_pdf4))
+cat("[PASS] 6-panel fma_plot_diagnostics() verified across unsexed, sexed, length-only, no-boot, PNG, & PDF.\n")
+
+stopifnot(is.function(FMA_ISS), is.function(fma_pull_data), is.function(fma_diagnose), is.function(fma_plot_diagnostics))
 cat("[PASS] All catch-weighted length & age composition mathematical tests passed.\n")

@@ -25,7 +25,7 @@ remotes::install_github("afsc-assessments/fmacomp")
 - **Conditional Age-at-Length (`CAAL`) & Conditional Length-at-Age (`CLAA`) (`conditional`)**: Optionally produces Stock Synthesis empirical `CAAL` ($P(A \mid L_{\text{bin}})$, with 3-stage + Option A single-vessel `BootESS` capped at `NSAMP_BIN`) and/or Bayes catch-weighted `CLAA` ($P(L_{\text{bin}} \mid A)$, correcting length-stratified otolith quota bias with continuous `MEAN_LEN_AT_AGE` and coupled `BootESS`) via `conditional = c("none", "caal", "claa", "both")`.
 - **Compiled C 3-Stage Bootstrap ISS (`boot_ess = TRUE`)**: Flat Compressed Sparse Row (`CSR`) C kernel (`src/bootstrap_kernel.c`) resamples `Vessel -> Haul -> Fish/Otolith` in a single pass and applies Option A centered Dirichlet-Multinomial variance borrowing on single-vessel/single-haul ($V_s = 1 / H_s = 1$) strata to compute McAllister–Ianelli Harmonic Mean (`BootESS`) and Variance-Ratio (`BootESS_VR`) Input Sample Sizes in seconds.
 - **Single-Pull Query Caching (`fma_pull_data()`)**: Pulls era-bounded, pre-aggregated Oracle tables once over VPN so repeated sensitivity runs across `len_bins`, `min_lengths`, `SEX`, or `alk_borrow` run in memory via `FMA_ISS(raw_data = ...)`.
-- **Built-In Assessment QA Diagnostics (`fma_diagnose()`)**: Reports `BootESS` Monte Carlo precision (`BootESS_MC_CV`), bin-level 95% bootstrap envelopes (`CI_LO`, `CI_HI`), realized cluster design effects (`DEFF_REALIZED`, `ESS_PER_HAUL`), age-vs-length bottleneck classification (`AGE_TO_LEN_ESS`), catch-reweighting Total Variation Distance (`TVD_WT`), and `AVEWT` imputation tier shares (`AVEWT_GEAR_PROP`).
+- **Built-In Assessment QA Diagnostics & 6-Panel Visual Dashboard (`fma_diagnose()`, `fma_plot_diagnostics()`)**: Reports `BootESS` Monte Carlo precision (`BootESS_MC_CV`), bin-level 95% bootstrap envelopes (`CI_LO`, `CI_HI`), realized cluster design effects (`DEFF_REALIZED`, `ESS_PER_HAUL`), age-vs-length bottleneck classification (`AGE_TO_LEN_ESS`), catch-reweighting Total Variation Distance (`TVD_WT`), `AVEWT` imputation tier shares (`AVEWT_GEAR_PROP`), and renders a self-contained 6-panel QA dashboard in one function call.
 - **Zero-Plaintext Credentials & MSA Confidentiality**: Connects via OS Credential Manager (`keyring`) using `fma_connect_afsc()` and `fma_connect_akfin()`, and provides `fma_screen_summary()` for Magnuson-Stevens Act Rule-of-Three screening.
 
 ## Quick Start
@@ -127,8 +127,12 @@ comp_cond <- FMA_ISS(
   boot_seed     = 2024L
 )
 
-# 4. Inspect annual, gear, CAAL, & CLAA assessment QA diagnostics:
-qa <- fma_diagnose(comp_cond)
+# 4. Inspect QA tables & render the 6-panel visual QA dashboard:
+qa <- fma_plot_diagnostics(
+  comp_cond,
+  title     = "BS Pacific Cod Fishery QA Dashboard",
+  save_path = "outputs/confidential/pcod_qa_dashboard.png"
+)
 print(qa$length_qa)
 print(qa$age_qa)
 print(qa$caal_qa)

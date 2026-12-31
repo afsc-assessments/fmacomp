@@ -128,7 +128,7 @@ Compute catch-weighted comps, ALK ages, and C-accelerated 3-stage `BootESS` (`FM
 </div>
 <div class="pipeline-step">
 <strong>4. Audit Diagnostics</strong>
-Inspect coverage, clustering, `AVEWT` tiers, cohort tracking, and `QA_FLAG`s (`fma_diagnose()`).
+Inspect QA tables & 6-panel visual dashboard (`fma_diagnose()`, `fma_plot_diagnostics()`).
 </div>
 <div class="pipeline-step">
 <strong>5. Format & Screen</strong>
@@ -145,7 +145,8 @@ Reshape wide for SS3 (`Nsamp = BootESS`) and apply MSA Rule-of-3 (`fma_screen_su
 | `fma_pull_data()` | Data Retrieval | Execute all era-bounded SQL queries once and return a reusable `fma_raw_data` object in memory. |
 | `FMA_ISS()` | Core Estimation | End-to-end wrapper (queries Oracle or reuses `raw_data`) returning catch-weighted comps + `BootESS`. |
 | `compute_catch_compositions()` | Core Estimation | Database-free estimator operating on pre-loaded `data.table`s (ideal for offline/custom/synthetic runs). |
-| `fma_diagnose()` | QA Diagnostics | Summarize all 6 diagnostic families into `$length_qa`, `$gear_length_qa`, and `$age_qa` with `QA_FLAG`s. |
+| `fma_diagnose()` | QA Diagnostics | Summarize all diagnostic families into `$length_qa`, `$gear_length_qa`, `$age_qa`, `$caal_qa`, and `$claa_qa`. |
+| `fma_plot_diagnostics()` | QA Diagnostics | Render a self-contained **6-panel visual QA dashboard** (interactive or saved `.png`/`.pdf`) for any run. |
 | `fma_screen_summary()` | Confidentiality | Suppress strata with `< 3` vessels or `< 3` processors per Magnuson-Stevens Act (MSA) Rule of Three. |
 | `build_avewt_hierarchy()`, `assign_avewt_inplace()` | Weight Utilities | Build 7-tier (`YAGM -> Y`) haul-deduplicated mean fish weights and impute `AVEWT` + `AVEWT_TIER`. |
 | `map_to_len_bins()`, `fuzzy_dates_dt()` | Binning & Joins | Clamp/bin raw lengths to SS3 lower bin edges; perform $O(N \log M)$ rolling port-to-fish-ticket joins. |
@@ -946,134 +947,15 @@ knitr::kable(
 * **`2023` (Unaged Year via `"ialk"`)**: `NSAMP_AGE = 0`, automatically tagged `BORROWED_ALK(ialk)`, with a realistic coupled `BootESS_AGE` reflecting both 2023 length sampling and multi-year reference otolith uncertainty.
 * **`2024` (Sparse Otoliths)**: `BootESS_LEN` is high (`> 500`), but with only `35` otoliths, `BootESS_AGE` drops to `~40--60` (`AGE_TO_LEN_ESS < 0.15`), cleanly triggering **`BOTTLENECK = "OTOLITH_SAMPLING"`**—telling the assessment author that requesting more 2024 otolith reads will directly pay off!
 
-## Step 3: Visual 6-Panel QA Diagnostic Dashboard
+## Step 3: One-Line Visual 6-Panel QA Diagnostic Dashboard (`fma_plot_diagnostics()`)
+
+Because `fmacomp` embeds `FREQ_RAW`, `[CI_LO, CI_HI]`, `ALK_METHOD`, and `catch_coverage` directly inside the returned composition object, calling **`fma_plot_diagnostics()`** renders the entire 6-panel QA dashboard for **any** run (`AGE = TRUE` or `AGE = FALSE`, sexed or unsexed, 3 years or 45 years)—automatically selecting the highest-`TVD_WT` year for Panel A and the lowest-`BootESS` age year for Panel E unless overridden via `focus_year` / `age_focus_year` (and optionally saving to disk via `save_path = "outputs/confidential/qa_dashboard.png"`):
 
 ```{r walkthrough-dashboard, fig.height=10.2}
-op_dash <- par(mfrow = c(3, 2), mar = c(4.2, 4.5, 2.8, 1.2))
-
-lqa <- qa_tuned$length_qa
-aqa <- qa_tuned$age_qa
-
-# Panel A: 2022 Catch-Weighted vs. Raw Unweighted Length Composition + 95% Bootstrap Ribbon
-lf22 <- run_tuned$length_single[YEAR == 2022 & LENGTH >= 20 & LENGTH <= 95]
-raw22 <- walk_obs[YEAR == 2022, .(N = sum(SUM_FREQUENCY)),
-                  by = .(LENGTH = map_to_len_bins(LENGTH, seq(15.5, 99.5, 2)))]
-raw22[, P_RAW := N / sum(N)]
-cmp22 <- merge(lf22, raw22[, .(LENGTH, P_RAW)], by = "LENGTH", all.x = TRUE)
-cmp22[is.na(P_RAW), P_RAW := 0]
-
-plot(
-  NULL, xlim = c(20, 95), ylim = c(0, max(c(cmp22$CI_HI, cmp22$P_RAW)) * 1.18),
-  xlab = "Length Bin (cm)", ylab = "Proportion",
-  main = "A. 2022 Catch-Weighting Shift & 95% CI Ribbon"
+fma_plot_diagnostics(
+  run_tuned,
+  title = "5-Year Synthetic Fishery — 6-Panel Assessment QA Dashboard"
 )
-grid(col = "gray88")
-polygon(
-  c(cmp22$LENGTH, rev(cmp22$LENGTH)),
-  c(cmp22$CI_LO, rev(cmp22$CI_HI)),
-  col = adjustcolor("#1b6ca8", alpha.f = 0.24), border = NA
-)
-lines(cmp22$LENGTH, cmp22$P_RAW, col = "#d95f02", lwd = 2.0, lty = 2)
-lines(cmp22$LENGTH, cmp22$FREQ,  col = "#1b365d", lwd = 2.4)
-legend(
-  "topright",
-  legend = c(
-    "Catch-Weighted FREQ + 95% CI",
-    sprintf("Raw Unweighted (TVD=%.2f, Shift=%+.1f cm)",
-            lqa[YEAR == 2022]$TVD_WT, lqa[YEAR == 2022]$MEAN_LEN_SHIFT)
-  ),
-  col = c("#1b365d", "#d95f02"), lwd = c(2.4, 2.0), lty = c(1, 2), bty = "n", cex = 0.80
-)
-
-# Panel B: Realized Design Effect (NSAMP / BootESS) Across Regimes (Log Scale)
-bp_deff <- barplot(
-  lqa$DEFF_REALIZED, names.arg = lqa$YEAR, log = "y",
-  ylim = c(1, max(lqa$DEFF_REALIZED) * 2.5),
-  col = ifelse(lqa$DEFF_REALIZED > 40, "#c44e52", "#2b5c8f"), border = NA,
-  xlab = "Year", ylab = "DEFF_REALIZED (log scale)",
-  main = "B. Realized Cluster Design Effect (NSAMP / BootESS)"
-)
-grid(nx = NA, ny = NULL, col = "gray88")
-abline(h = c(5, 25), lty = 3, col = "gray45")
-text(bp_deff, lqa$DEFF_REALIZED, labels = sprintf("%.1f", lqa$DEFF_REALIZED), pos = 3, cex = 0.82)
-
-# Panel C: Cohort-Tracking Bubble Plot (2020-2024) Colored by ALK_METHOD
-af_b <- run_tuned$age_single[FREQ > 0.008]
-bg_col <- ifelse(af_b$ALK_METHOD == "annual",
-                 adjustcolor("#1b365d", alpha.f = 0.72),
-                 adjustcolor("#15803d", alpha.f = 0.80))
-plot(
-  af_b$YEAR, af_b$AGE, type = "n",
-  xlim = c(2019.6, 2024.4), ylim = c(1, 12.4), xaxt = "n",
-  xlab = "Year", ylab = "Age (years)",
-  main = "C. Cohort Tracking Across Unaged 2023 (IALK)"
-)
-axis(1, at = 2020:2024)
-grid(col = "gray88")
-# True 2018 & 2020 cohort diagonals:
-segments(2020, 2, 2024, 6, col = "#d95f02", lty = 2, lwd = 1.8)
-segments(2022, 2, 2024, 4, col = "#15803d", lty = 2, lwd = 1.8)
-points(af_b$YEAR, af_b$AGE, cex = sqrt(af_b$FREQ) * 7.2, pch = 21, bg = bg_col, col = "#0f172a")
-legend(
-  "topleft",
-  legend = c('ALK_METHOD = "annual"', 'ALK_METHOD = "ialk" (2023, 0 otoliths)', "2018 & 2020 Cohort Ridges"),
-  pt.bg = c(adjustcolor("#1b365d", 0.72), adjustcolor("#15803d", 0.80), NA),
-  pch = c(21, 21, NA), lty = c(NA, NA, 2), col = c("#0f172a", "#0f172a", "#d95f02"),
-  pt.cex = 1.35, bty = "n", cex = 0.78
-)
-
-# Panel D: Length vs. Age BootESS & Precision Bottleneck (+/- 2 MC SE)
-x_i <- seq_len(nrow(aqa))
-l_se <- lqa$BootESS * lqa$BootESS_MC_CV
-a_se <- aqa$BootESS_AGE * aqa$BootESS_AGE_MC_CV
-ymax_ess <- max(c(lqa$BootESS + 2 * l_se, aqa$BootESS_AGE + 2 * a_se)) * 1.22
-
-plot(
-  x_i - 0.09, lqa$BootESS, pch = 16, cex = 1.25, col = "#2b5c8f",
-  xlim = c(0.5, nrow(aqa) + 0.5), ylim = c(0, ymax_ess), xaxt = "n",
-  xlab = "Year", ylab = "Bootstrap Effective Sample Size",
-  main = "D. Length vs. Age BootESS (+/- 2 MC SE)"
-)
-axis(1, at = x_i, labels = aqa$YEAR)
-grid(col = "gray88")
-arrows(x_i - 0.09, pmax(0, lqa$BootESS - 2 * l_se), x_i - 0.09, lqa$BootESS + 2 * l_se,
-       angle = 90, code = 3, length = 0.04, col = "#2b5c8f", lwd = 1.9)
-points(x_i + 0.09, aqa$BootESS_AGE, pch = 17, cex = 1.25, col = "#d95f02")
-arrows(x_i + 0.09, pmax(0, aqa$BootESS_AGE - 2 * a_se), x_i + 0.09, aqa$BootESS_AGE + 2 * a_se,
-       angle = 90, code = 3, length = 0.04, col = "#d95f02", lwd = 1.9)
-text(x_i + 0.09, aqa$BootESS_AGE + 2 * a_se, labels = aqa$BOTTLENECK, pos = 3, cex = 0.65, col = "#7c2d12")
-legend("topright", legend = c("Length BootESS", "Coupled Age BootESS"),
-       col = c("#2b5c8f", "#d95f02"), pch = c(16, 17), lwd = 1.9, bty = "n", cex = 0.80)
-
-# Panel E: 2024 Sparse-Otolith Age Composition + 95% Bootstrap Envelope
-af24 <- run_tuned$age_single[YEAR == 2024]
-bp_a24 <- barplot(
-  af24$FREQ, names.arg = af24$AGE, col = adjustcolor("#2b5c8f", 0.78), border = NA,
-  ylim = c(0, max(af24$CI_HI) * 1.20),
-  xlab = "Age (years)", ylab = "Age Proportion",
-  main = sprintf("E. 2024 Sparse-Age 95%% CI (35 Otoliths, BootESS=%.0f)", af24$BootESS[1])
-)
-grid(nx = NA, ny = NULL, col = "gray88")
-nz_a24 <- which(af24$CI_HI > af24$CI_LO + 1e-6)
-arrows(bp_a24[nz_a24], af24$CI_LO[nz_a24], bp_a24[nz_a24], af24$CI_HI[nz_a24],
-       angle = 90, code = 3, length = 0.04, col = "#0f172a", lwd = 1.8)
-points(bp_a24, af24$BOOT_MEAN, pch = 18, col = "#d95f02", cex = 1.2)
-legend("topright", legend = c("Point Estimate FREQ", "Bootstrap Mean + 95% CI"),
-       pch = c(15, 18), col = c(adjustcolor("#2b5c8f", 0.78), "#d95f02"), bty = "n", cex = 0.80)
-
-# Panel F: Mean Catch-Weighted vs. Raw Length Trajectory Across Years
-plot(
-  lqa$YEAR, lqa$MEAN_LEN_WT, type = "b", pch = 16, lwd = 2.4, col = "#1b365d",
-  ylim = range(c(lqa$MEAN_LEN_WT, lqa$MEAN_LEN_RAW)) + c(-3, 4),
-  xlab = "Year", ylab = "Mean Fish Length (cm)",
-  main = "F. Catch-Weighted vs. Unweighted Mean Length"
-)
-grid(col = "gray88")
-lines(lqa$YEAR, lqa$MEAN_LEN_RAW, type = "b", pch = 1, lty = 2, lwd = 2.0, col = "#d95f02")
-legend("topleft", legend = c("Catch-Weighted (MEAN_LEN_WT)", "Raw Observer Sample (MEAN_LEN_RAW)"),
-       col = c("#1b365d", "#d95f02"), pch = c(16, 1), lty = c(1, 2), lwd = c(2.4, 2.0), bty = "n", cex = 0.80)
-
-par(op_dash)
 ```
 
 ## Step 4: Inspecting Conditional `CAAL` ($P(A \mid L)$) & Catch-Weighted `CLAA` ($P(L \mid A)$)

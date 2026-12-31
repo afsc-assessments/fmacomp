@@ -3,6 +3,7 @@
 useDynLib(fmacomp, .registration = TRUE)
 export(FMA_ISS)
 export(fma_diagnose)
+export(fma_plot_diagnostics)
 export(fma_pull_data)
 export(assign_avewt_inplace)
 export(build_avewt_hierarchy)

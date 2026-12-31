@@ -2707,16 +2707,25 @@ compute_catch_compositions <- function(
   if (!SEX) {
     raw_bin_dt <- y_kept[, .(RAW_N = sum(SUM_FREQUENCY)), by = .(YEAR, LENGTH = LEN_BIN)]
     raw_bin_dt[, P_RAW := RAW_N / sum(RAW_N), by = .(YEAR)]
-    tvd_cmp <- merge(LF1[, .(YEAR, LENGTH, FREQ)], raw_bin_dt[, .(YEAR, LENGTH, P_RAW)],
-                     by = c("YEAR", "LENGTH"), all.x = TRUE)
+    LF1[, FREQ_RAW := 0.0]
+    LF1[raw_bin_dt, on = c("YEAR", "LENGTH"), FREQ_RAW := i.P_RAW]
+
+    raw_bin_g <- y_kept[, .(RAW_N = sum(SUM_FREQUENCY)), by = .(YEAR, GEAR, LENGTH = LEN_BIN)]
+    raw_bin_g[, P_RAW := RAW_N / sum(RAW_N), by = .(YEAR, GEAR)]
+    LF1.1[, FREQ_RAW := 0.0]
+    LF1.1[raw_bin_g, on = c("YEAR", "GEAR", "LENGTH"), FREQ_RAW := i.P_RAW]
   } else {
     raw_bin_dt <- y_kept[, .(RAW_N = sum(SUM_FREQUENCY)), by = .(YEAR, SEX, LENGTH = LEN_BIN)]
     raw_bin_dt[, P_RAW := RAW_N / sum(RAW_N), by = .(YEAR)]
-    tvd_cmp <- merge(LF1[, .(YEAR, SEX, LENGTH, FREQ)], raw_bin_dt[, .(YEAR, SEX, LENGTH, P_RAW)],
-                     by = c("YEAR", "SEX", "LENGTH"), all.x = TRUE)
+    LF1[, FREQ_RAW := 0.0]
+    LF1[raw_bin_dt, on = c("YEAR", "SEX", "LENGTH"), FREQ_RAW := i.P_RAW]
+
+    raw_bin_g <- y_kept[, .(RAW_N = sum(SUM_FREQUENCY)), by = .(YEAR, GEAR, SEX, LENGTH = LEN_BIN)]
+    raw_bin_g[, P_RAW := RAW_N / sum(RAW_N), by = .(YEAR, GEAR)]
+    LF1.1[, FREQ_RAW := 0.0]
+    LF1.1[raw_bin_g, on = c("YEAR", "GEAR", "SEX", "LENGTH"), FREQ_RAW := i.P_RAW]
   }
-  tvd_cmp[is.na(P_RAW), P_RAW := 0.0]
-  tvd_dt <- tvd_cmp[, .(TVD_WT = 0.5 * sum(abs(FREQ - P_RAW))), by = .(YEAR)]
+  tvd_dt <- LF1[, .(TVD_WT = 0.5 * sum(abs(FREQ - FREQ_RAW))), by = .(YEAR)]
 
   catch_cov_summary <- merge(catch_cov_summary, avewt_tier_summary, by = "YEAR", all.x = TRUE)
   catch_cov_summary <- merge(catch_cov_summary, mean_len_dt, by = "YEAR", all.x = TRUE)
@@ -4379,4 +4388,521 @@ fma_diagnose <- function(comp) {
   if (!is.null(claa_qa)) out_diag$claa_qa <- claa_qa
 
   structure(out_diag, class = c("fma_diagnostics", "list"))
+}
+
+#' Plot 6-Panel Stock Assessment QA Diagnostic Dashboard
+#'
+#' Renders a self-contained 6-panel visual quality assurance (QA) dashboard directly
+#' from any [FMA_ISS()] or [compute_catch_compositions()] output object (`AGE = TRUE`
+#' or `AGE = FALSE`, sexed or unsexed, short or multi-decade time series):
+#' \enumerate{
+#'   \item **Panel A**: Catch-weighted `FREQ` + 95% bootstrap envelope vs. unweighted
+#'     raw observer `FREQ_RAW` in `focus_year` (annotated with `TVD_WT` and `MEAN_LEN_SHIFT`).
+#'   \item **Panel B**: Realized cluster Design Effect (`DEFF_REALIZED = NSAMP / BootESS`)
+#'     across years (log scale, highlighting years with `DEFF > 40`).
+#'   \item **Panel C**: Cohort-tracking `YEAR x AGE` bubble plot color-coded by `ALK_METHOD`
+#'     (`"annual"`, `"ialk"`, `"pool"`), or Catch Coverage & `AVEWT` Gear-Tier audit
+#'     when `AGE = FALSE`.
+#'   \item **Panel D**: Length vs. Coupled Age `BootESS` (`+/- 2 MC SE`) and precision
+#'     bottleneck regime (`BOTTLENECK`), or `BootESS` vs. `BootESS_VR` & `NHAUL`
+#'     when `AGE = FALSE`.
+#'   \item **Panel E**: Focal age composition + 95% bootstrap CI in `age_focus_year`
+#'     (defaults to the lowest-`BootESS` age year), or By-Gear length compositions
+#'     in `focus_year` when `AGE = FALSE`.
+#'   \item **Panel F**: Annual catch-weighted (`MEAN_LEN_WT`) vs. raw unweighted
+#'     (`MEAN_LEN_RAW`) mean length trajectory across all years.
+#' }
+#'
+#' @param comp Composition output list returned by [FMA_ISS()] or
+#'   [compute_catch_compositions()].
+#' @param focus_year Optional integer year for Panel A (defaults to the year
+#'   with the largest catch-reweighting shift `TVD_WT`, or the terminal year).
+#' @param age_focus_year Optional integer year for Panel E when `AGE = TRUE`
+#'   (defaults to the year with the smallest `BootESS_AGE`, highlighting the
+#'   most uncertain / sparse-otolith year).
+#' @param title Optional overall dashboard title drawn in the outer top margin.
+#' @param save_path Optional file path ending in `.png` or `.pdf`. When `NULL`
+#'   (default), plots to the active graphics device; when supplied, saves the
+#'   dashboard to disk and closes the file device cleanly.
+#' @param width Numeric figure width in inches when `save_path` is used (default `11`).
+#' @param height Numeric figure height in inches when `save_path` is used (default `10.2`).
+#' @param dpi Integer resolution (dots per inch) for `.png` output (default `150L`).
+#'
+#' @return Invisibly returns the [fma_diagnose()] `fma_diagnostics` list for `comp`.
+#' @export
+#' @examples
+#' \dontrun{
+#' qa <- fma_plot_diagnostics(pcod_comp, title = "BS Pacific Cod Fishery QA")
+#' fma_plot_diagnostics(pcod_comp, save_path = "outputs/confidential/pcod_qa.png")
+#' }
+fma_plot_diagnostics <- function(
+  comp,
+  focus_year     = NULL,
+  age_focus_year = NULL,
+  title          = NULL,
+  save_path      = NULL,
+  width          = 11,
+  height         = 10.2,
+  dpi            = 150L
+) {
+  if (inherits(comp, "fma_diagnostics")) {
+    stop(
+      "Pass the composition output `comp` from FMA_ISS() or compute_catch_compositions() ",
+      "(rather than `fma_diagnose(comp)`) to fma_plot_diagnostics().",
+      call. = FALSE
+    )
+  }
+
+  qa <- fma_diagnose(comp)
+  has_named <- !is.null(names(comp)) && "length_single" %in% names(comp)
+  lf1   <- data.table::as.data.table(if (has_named) comp$length_single  else comp[[1L]])
+  lf1.1 <- data.table::as.data.table(if (has_named) comp$length_by_gear else comp[[2L]])
+  af1   <- if (has_named && !is.null(comp$age_single)) data.table::as.data.table(comp$age_single) else NULL
+
+  lqa <- qa$length_qa
+  aqa <- qa$age_qa
+  has_age  <- !is.null(af1) && nrow(af1) > 0L && !is.null(aqa) && nrow(aqa) > 0L
+  has_boot <- "BootESS" %in% names(lqa) && any(!is.na(lqa$BootESS) & lqa$BootESS > 0)
+
+  if (!is.null(focus_year)) {
+    focus_year <- as.integer(focus_year[[1L]])
+    if (!focus_year %in% lqa$YEAR) {
+      stop("`focus_year = ", focus_year, "` not found in `comp`. Available years: ",
+           paste(lqa$YEAR, collapse = ", "), call. = FALSE)
+    }
+  } else if ("TVD_WT" %in% names(lqa) && any(!is.na(lqa$TVD_WT))) {
+    focus_year <- lqa$YEAR[which.max(ifelse(is.na(lqa$TVD_WT), -1.0, lqa$TVD_WT))]
+  } else {
+    focus_year <- max(lqa$YEAR)
+  }
+
+  if (has_age) {
+    if (!is.null(age_focus_year)) {
+      age_focus_year <- as.integer(age_focus_year[[1L]])
+      if (!age_focus_year %in% aqa$YEAR) {
+        stop("`age_focus_year = ", age_focus_year, "` not found in `age_single`. Available years: ",
+             paste(aqa$YEAR, collapse = ", "), call. = FALSE)
+      }
+    } else if (any(!is.na(aqa$BootESS_AGE) & aqa$BootESS_AGE > 0)) {
+      age_focus_year <- aqa$YEAR[which.min(ifelse(is.na(aqa$BootESS_AGE), Inf, aqa$BootESS_AGE))]
+    } else {
+      age_focus_year <- max(aqa$YEAR)
+    }
+  }
+
+  if (!is.null(save_path) && nzchar(save_path)) {
+    dir_p <- dirname(save_path)
+    if (!dir.exists(dir_p)) dir.create(dir_p, recursive = TRUE, showWarnings = FALSE)
+    ext <- tolower(tools::file_ext(save_path))
+    if (ext == "pdf") {
+      grDevices::pdf(file = save_path, width = width, height = height)
+    } else {
+      grDevices::png(filename = save_path, width = width, height = height, units = "in", res = as.integer(dpi))
+    }
+    dev_opened <- grDevices::dev.cur()
+    on.exit(grDevices::dev.off(dev_opened), add = TRUE)
+  }
+
+  oma_use <- if (!is.null(title) && nzchar(title)) c(0, 0, 2.3, 0) else c(0, 0, 0, 0)
+  op <- graphics::par(mfrow = c(3L, 2L), mar = c(4.2, 4.5, 2.8, 1.2), oma = oma_use)
+  on.exit(graphics::par(op), add = TRUE)
+
+  ## ---------------------------------------------------------------------------
+  ## Panel A: Focal Year Catch-Weighted vs. Raw Length Composition + 95% CI
+  ## ---------------------------------------------------------------------------
+  lf_sub <- lf1[YEAR == focus_year]
+  has_raw_col <- "FREQ_RAW" %in% names(lf_sub) && any(!is.na(lf_sub$FREQ_RAW))
+  if ("SEX" %in% names(lf_sub)) {
+    lf_f <- lf_sub[, .(
+      FREQ      = sum(FREQ, na.rm = TRUE),
+      FREQ_RAW  = if (has_raw_col) sum(FREQ_RAW, na.rm = TRUE) else NA_real_,
+      BOOT_MEAN = if (all(is.na(BOOT_MEAN))) NA_real_ else sum(BOOT_MEAN, na.rm = TRUE),
+      BOOT_SD_C = if (all(is.na(BOOT_SD)))   NA_real_ else sqrt(sum(BOOT_SD^2, na.rm = TRUE))
+    ), by = .(LENGTH)]
+    lf_f[, `:=`(
+      CI_LO = pmax(0.0, BOOT_MEAN - 1.96 * BOOT_SD_C),
+      CI_HI = pmin(1.0, BOOT_MEAN + 1.96 * BOOT_SD_C)
+    )]
+  } else {
+    lf_f <- data.table::copy(lf_sub)
+    if (!has_raw_col) lf_f[, FREQ_RAW := NA_real_]
+  }
+  data.table::setorder(lf_f, LENGTH)
+
+  act_bins <- which(lf_f$FREQ > 1e-4 | (!is.na(lf_f$FREQ_RAW) & lf_f$FREQ_RAW > 1e-4))
+  if (length(act_bins) >= 2L) {
+    i_min <- max(1L, min(act_bins) - 2L)
+    i_max <- min(nrow(lf_f), max(act_bins) + 2L)
+    lf_f  <- lf_f[i_min:i_max]
+  }
+
+  ymax_a <- max(c(lf_f$FREQ, lf_f$CI_HI, lf_f$FREQ_RAW), na.rm = TRUE)
+  if (!is.finite(ymax_a) || ymax_a <= 0) ymax_a <- 0.1
+  graphics::plot(
+    NULL, xlim = range(lf_f$LENGTH), ylim = c(0, ymax_a * 1.20),
+    xlab = "Length Bin (cm)", ylab = "Proportion",
+    main = sprintf("A. %d Catch-Weighting Shift & 95%% CI", focus_year)
+  )
+  graphics::grid(col = "gray88")
+  if (any(!is.na(lf_f$CI_LO) & !is.na(lf_f$CI_HI))) {
+    graphics::polygon(
+      c(lf_f$LENGTH, rev(lf_f$LENGTH)),
+      c(lf_f$CI_LO, rev(lf_f$CI_HI)),
+      col = grDevices::adjustcolor("#1b6ca8", alpha.f = 0.24), border = NA
+    )
+  }
+  if (has_raw_col) {
+    graphics::lines(lf_f$LENGTH, lf_f$FREQ_RAW, col = "#d95f02", lwd = 2.0, lty = 2)
+  }
+  graphics::lines(lf_f$LENGTH, lf_f$FREQ, col = "#1b365d", lwd = 2.4)
+  lqa_f <- lqa[YEAR == focus_year]
+  leg_a <- c(
+    sprintf("Catch-Weighted FREQ%s", if (has_boot) " + 95% CI" else ""),
+    if (has_raw_col && "TVD_WT" %in% names(lqa_f)) {
+      sprintf("Raw Sample (TVD=%.2f, Shift=%+.1f cm)", lqa_f$TVD_WT[1L], lqa_f$MEAN_LEN_SHIFT[1L])
+    } else NULL
+  )
+  graphics::legend(
+    "topright", legend = leg_a,
+    col = c("#1b365d", "#d95f02")[seq_along(leg_a)],
+    lwd = c(2.4, 2.0)[seq_along(leg_a)], lty = c(1, 2)[seq_along(leg_a)],
+    bty = "n", cex = 0.78
+  )
+
+  ## ---------------------------------------------------------------------------
+  ## Panel B: Realized Cluster Design Effect (`DEFF_REALIZED = NSAMP / BootESS`)
+  ## ---------------------------------------------------------------------------
+  n_yr <- nrow(lqa)
+  if (has_boot && any(!is.na(lqa$DEFF_REALIZED) & lqa$DEFF_REALIZED > 0)) {
+    deff_vals <- pmax(0.5, lqa$DEFF_REALIZED)
+    ymax_b    <- max(deff_vals, na.rm = TRUE) * 2.4
+    bar_cols  <- ifelse(!is.na(lqa$DEFF_REALIZED) & lqa$DEFF_REALIZED > 40, "#c44e52", "#2b5c8f")
+    if (n_yr <= 15L) {
+      bp_b <- graphics::barplot(
+        deff_vals, names.arg = lqa$YEAR, log = "y",
+        ylim = c(0.8, max(35, ymax_b)), col = bar_cols, border = NA,
+        xlab = "Year", ylab = "DEFF_REALIZED (log scale)",
+        main = "B. Realized Cluster Design Effect (NSAMP / BootESS)"
+      )
+      graphics::grid(nx = NA, ny = NULL, col = "gray88")
+      graphics::abline(h = c(5, 25), lty = 3, col = "gray45")
+      graphics::text(bp_b, deff_vals, labels = sprintf("%.1f", lqa$DEFF_REALIZED), pos = 3, cex = 0.78)
+    } else {
+      graphics::plot(
+        lqa$YEAR, deff_vals, type = "h", log = "y", lwd = 2.6, col = bar_cols,
+        ylim = c(0.8, max(35, ymax_b)),
+        xlab = "Year", ylab = "DEFF_REALIZED (log scale)",
+        main = "B. Realized Cluster Design Effect (NSAMP / BootESS)"
+      )
+      graphics::grid(col = "gray88")
+      graphics::abline(h = c(5, 25), lty = 3, col = "gray45")
+      graphics::points(lqa$YEAR, deff_vals, pch = 16, cex = 0.85, col = bar_cols)
+    }
+    graphics::legend(
+      "topright",
+      legend = c("Normal (<= 40)", "High Clustering / Leverage (> 40)", "Typical Groundfish Band (5-25)"),
+      col = c("#2b5c8f", "#c44e52", "gray45"), pch = c(15, 15, NA), lty = c(NA, NA, 3),
+      bty = "n", cex = 0.74
+    )
+  } else {
+    graphics::plot(
+      lqa$YEAR, lqa$NHAUL, type = "b", pch = 16, lwd = 2.2, col = "#2b5c8f",
+      ylim = c(0, max(lqa$NHAUL, na.rm = TRUE) * 1.2),
+      xlab = "Year", ylab = "Sampled Hauls (NHAUL)",
+      main = "B. Annual Sampled Hauls (boot_ess = FALSE)"
+    )
+    graphics::grid(col = "gray88")
+  }
+
+  ## ---------------------------------------------------------------------------
+  ## Panel C: Cohort Bubble Plot (`AGE = TRUE`) or Coverage Audit (`AGE = FALSE`)
+  ## ---------------------------------------------------------------------------
+  if (has_age) {
+    if ("SEX" %in% names(af1)) {
+      af_bub <- af1[, .(
+        FREQ       = sum(FREQ, na.rm = TRUE),
+        ALK_METHOD = if ("ALK_METHOD" %in% names(af1)) ALK_METHOD[1L] else "annual"
+      ), by = .(YEAR, AGE)]
+    } else {
+      af_bub <- data.table::copy(af1)
+      if (!"ALK_METHOD" %in% names(af_bub)) af_bub[, ALK_METHOD := "annual"]
+    }
+    af_bub <- af_bub[FREQ > 0.005]
+    meth_map <- c(
+      annual = grDevices::adjustcolor("#1b365d", alpha.f = 0.72),
+      ialk   = grDevices::adjustcolor("#15803d", alpha.f = 0.80),
+      pool   = grDevices::adjustcolor("#d95f02", alpha.f = 0.78)
+    )
+    bg_vec <- meth_map[af_bub$ALK_METHOD]
+    bg_vec[is.na(bg_vec)] <- meth_map[["annual"]]
+    bub_scale <- if (nrow(aqa) > 20L) 4.6 else if (nrow(aqa) > 10L) 5.8 else 7.0
+
+    yr_rng  <- range(aqa$YEAR)
+    age_rng <- range(af1$AGE)
+    graphics::plot(
+      af_bub$YEAR, af_bub$AGE, type = "n",
+      xlim = yr_rng + c(-0.45, 0.45), ylim = c(age_rng[1L] - 0.3, age_rng[2L] + 1.2),
+      xaxt = if (nrow(aqa) <= 10L) "n" else "s",
+      xlab = "Year", ylab = "Age (years)",
+      main = "C. Cohort-Tracking Bubble Plot by ALK_METHOD"
+    )
+    if (nrow(aqa) <= 10L) graphics::axis(1L, at = sort(unique(aqa$YEAR)))
+    graphics::grid(col = "gray88")
+    graphics::points(
+      af_bub$YEAR, af_bub$AGE,
+      cex = sqrt(af_bub$FREQ) * bub_scale, pch = 21, bg = bg_vec, col = "#0f172a"
+    )
+    meths_pres <- intersect(c("annual", "ialk", "pool"), unique(af_bub$ALK_METHOD))
+    meth_labs  <- c(
+      annual = 'ALK_METHOD = "annual"',
+      ialk   = 'ALK_METHOD = "ialk"',
+      pool   = 'ALK_METHOD = "pool"'
+    )[meths_pres]
+    graphics::legend(
+      "topleft", legend = meth_labs, pt.bg = meth_map[meths_pres],
+      pch = 21, col = "#0f172a", pt.cex = 1.3, bty = "n", cex = 0.76
+    )
+  } else {
+    cov_y  <- if ("COVERED_CATCH_PROP" %in% names(lqa)) lqa$COVERED_CATCH_PROP else rep(NA_real_, n_yr)
+    gear_y <- if ("AVEWT_GEAR_PROP" %in% names(lqa))    lqa$AVEWT_GEAR_PROP    else rep(NA_real_, n_yr)
+    graphics::plot(
+      lqa$YEAR, cov_y, type = "b", pch = 16, lwd = 2.3, col = "#1b365d",
+      ylim = c(0, 1.12), xlab = "Year", ylab = "Proportion of Catch",
+      main = "C. Catch Coverage & Gear AVEWT Audit"
+    )
+    graphics::grid(col = "gray88")
+    graphics::lines(lqa$YEAR, gear_y, type = "b", pch = 17, lwd = 2.0, lty = 2, col = "#15803d")
+    graphics::abline(h = c(0.70, 0.80), lty = 3, col = c("#c44e52", "gray50"))
+    graphics::legend(
+      "bottomright",
+      legend = c("COVERED_CATCH_PROP (>= 0.70)", "AVEWT_GEAR_PROP (>= 0.80)"),
+      col = c("#1b365d", "#15803d"), pch = c(16, 17), lty = c(1, 2), lwd = 2.0, bty = "n", cex = 0.76
+    )
+  }
+
+  ## ---------------------------------------------------------------------------
+  ## Panel D: Length vs. Age `BootESS` (+/- 2 MC SE) & Bottleneck
+  ## ---------------------------------------------------------------------------
+  if (has_age && has_boot) {
+    comb_ess <- merge(
+      lqa[, .(YEAR, BootESS, BootESS_MC_CV)],
+      aqa[, .(YEAR, BootESS_AGE, BootESS_AGE_MC_CV, BOTTLENECK)],
+      by = "YEAR", all = TRUE
+    )
+    data.table::setorder(comb_ess, YEAR)
+    l_se <- ifelse(is.na(comb_ess$BootESS_MC_CV), 0.0, comb_ess$BootESS * comb_ess$BootESS_MC_CV)
+    a_se <- ifelse(is.na(comb_ess$BootESS_AGE_MC_CV), 0.0, comb_ess$BootESS_AGE * comb_ess$BootESS_AGE_MC_CV)
+    ymax_d <- max(c(comb_ess$BootESS + 2 * l_se, comb_ess$BootESS_AGE + 2 * a_se), na.rm = TRUE) * 1.24
+    if (!is.finite(ymax_d) || ymax_d <= 0) ymax_d <- 100
+
+    dx <- if (nrow(comb_ess) <= 15L) 0.12 else 0.0
+    graphics::plot(
+      comb_ess$YEAR - dx, comb_ess$BootESS, pch = 16, cex = 1.15, col = "#2b5c8f",
+      xlim = range(comb_ess$YEAR) + c(-0.5, 0.5), ylim = c(0, ymax_d),
+      xaxt = if (nrow(comb_ess) <= 10L) "n" else "s",
+      xlab = "Year", ylab = "Bootstrap Effective Sample Size",
+      main = "D. Length vs. Age BootESS (+/- 2 MC SE)"
+    )
+    if (nrow(comb_ess) <= 10L) graphics::axis(1L, at = comb_ess$YEAR)
+    graphics::grid(col = "gray88")
+    if (nrow(comb_ess) > 10L) {
+      graphics::lines(comb_ess$YEAR, comb_ess$BootESS, col = grDevices::adjustcolor("#2b5c8f", 0.5), lwd = 1.4)
+      graphics::lines(comb_ess$YEAR, comb_ess$BootESS_AGE, col = grDevices::adjustcolor("#d95f02", 0.5), lwd = 1.4)
+    }
+
+    ok_l <- which(!is.na(comb_ess$BootESS) & l_se > 1e-6)
+    if (length(ok_l) > 0L) {
+      graphics::arrows(
+        comb_ess$YEAR[ok_l] - dx, pmax(0, comb_ess$BootESS[ok_l] - 2 * l_se[ok_l]),
+        comb_ess$YEAR[ok_l] - dx, comb_ess$BootESS[ok_l] + 2 * l_se[ok_l],
+        angle = 90, code = 3, length = 0.035, col = "#2b5c8f", lwd = 1.7
+      )
+    }
+    ok_a <- which(!is.na(comb_ess$BootESS_AGE))
+    if (length(ok_a) > 0L) {
+      is_oto <- !is.na(comb_ess$BOTTLENECK[ok_a]) & comb_ess$BOTTLENECK[ok_a] == "OTOLITH_SAMPLING"
+      graphics::points(
+        comb_ess$YEAR[ok_a] + dx, comb_ess$BootESS_AGE[ok_a],
+        pch = ifelse(is_oto, 24, 17), bg = "#fee2e2",
+        col = ifelse(is_oto, "#b91c1c", "#d95f02"), cex = 1.2, lwd = 1.6
+      )
+      ok_ase <- ok_a[a_se[ok_a] > 1e-6]
+      if (length(ok_ase) > 0L) {
+        graphics::arrows(
+          comb_ess$YEAR[ok_ase] + dx, pmax(0, comb_ess$BootESS_AGE[ok_ase] - 2 * a_se[ok_ase]),
+          comb_ess$YEAR[ok_ase] + dx, comb_ess$BootESS_AGE[ok_ase] + 2 * a_se[ok_ase],
+          angle = 90, code = 3, length = 0.035, col = "#d95f02", lwd = 1.7
+        )
+      }
+      if (nrow(comb_ess) <= 10L) {
+        graphics::text(
+          comb_ess$YEAR[ok_a] + dx, comb_ess$BootESS_AGE[ok_a] + 2 * a_se[ok_a],
+          labels = comb_ess$BOTTLENECK[ok_a], pos = 3, cex = 0.64, col = "#7c2d12"
+        )
+      }
+    }
+    graphics::legend(
+      "topright",
+      legend = c("Length BootESS", "Age BootESS", "Otolith-Limited (< 0.50)"),
+      col = c("#2b5c8f", "#d95f02", "#b91c1c"), pch = c(16, 17, 24), pt.bg = c(NA, NA, "#fee2e2"),
+      bty = "n", cex = 0.75
+    )
+  } else if (has_boot) {
+    l_se <- ifelse(is.na(lqa$BootESS_MC_CV), 0.0, lqa$BootESS * lqa$BootESS_MC_CV)
+    ymax_d <- max(c(lqa$BootESS + 2 * l_se, lqa$BootESS_VR, lqa$NHAUL), na.rm = TRUE) * 1.20
+    graphics::plot(
+      lqa$YEAR, lqa$BootESS, type = "b", pch = 16, lwd = 2.2, col = "#2b5c8f",
+      ylim = c(0, ymax_d), xlab = "Year", ylab = "Sample Size",
+      main = "D. BootESS (+/- 2 MC SE) vs. BootESS_VR & NHAUL"
+    )
+    graphics::grid(col = "gray88")
+    ok_l <- which(l_se > 1e-6)
+    if (length(ok_l) > 0L) {
+      graphics::arrows(
+        lqa$YEAR[ok_l], pmax(0, lqa$BootESS[ok_l] - 2 * l_se[ok_l]),
+        lqa$YEAR[ok_l], lqa$BootESS[ok_l] + 2 * l_se[ok_l],
+        angle = 90, code = 3, length = 0.035, col = "#2b5c8f", lwd = 1.7
+      )
+    }
+    graphics::lines(lqa$YEAR, lqa$BootESS_VR, type = "b", pch = 1, lty = 2, col = "#15803d", lwd = 1.8)
+    graphics::lines(lqa$YEAR, lqa$NHAUL, type = "b", pch = 17, lty = 3, col = "#d97706", lwd = 1.8)
+    graphics::legend(
+      "topright", legend = c("BootESS (HM)", "BootESS_VR", "Sampled Hauls (NHAUL)"),
+      col = c("#2b5c8f", "#15803d", "#d97706"), pch = c(16, 1, 17), lty = c(1, 2, 3),
+      bty = "n", cex = 0.76
+    )
+  } else {
+    graphics::plot(
+      lqa$YEAR, lqa$NSAMP, type = "b", pch = 16, lwd = 2.2, col = "#1b365d",
+      xlab = "Year", ylab = "Measured Fish (NSAMP)", main = "D. Annual Measured Lengths (NSAMP)"
+    )
+    graphics::grid(col = "gray88")
+  }
+
+  ## ---------------------------------------------------------------------------
+  ## Panel E: Focal Year Age Comp + 95% CI (`AGE = TRUE`) or By-Gear Length Comps
+  ## ---------------------------------------------------------------------------
+  if (has_age) {
+    af_sub <- af1[YEAR == age_focus_year]
+    if ("SEX" %in% names(af_sub)) {
+      af_f <- af_sub[, .(
+        FREQ      = sum(FREQ, na.rm = TRUE),
+        BOOT_MEAN = if (all(is.na(BOOT_MEAN))) NA_real_ else sum(BOOT_MEAN, na.rm = TRUE),
+        BOOT_SD_C = if (all(is.na(BOOT_SD)))   NA_real_ else sqrt(sum(BOOT_SD^2, na.rm = TRUE))
+      ), by = .(AGE)]
+      af_f[, `:=`(
+        CI_LO = pmax(0.0, BOOT_MEAN - 1.96 * BOOT_SD_C),
+        CI_HI = pmin(1.0, BOOT_MEAN + 1.96 * BOOT_SD_C)
+      )]
+    } else {
+      af_f <- data.table::copy(af_sub)
+    }
+    data.table::setorder(af_f, AGE)
+    aqa_f <- aqa[YEAR == age_focus_year]
+    ymax_e <- max(c(af_f$FREQ, af_f$CI_HI), na.rm = TRUE) * 1.22
+    if (!is.finite(ymax_e) || ymax_e <= 0) ymax_e <- 0.2
+
+    bp_e <- graphics::barplot(
+      af_f$FREQ, names.arg = af_f$AGE,
+      col = grDevices::adjustcolor("#2b5c8f", alpha.f = 0.78), border = NA,
+      ylim = c(0, ymax_e), xlab = "Age (years)", ylab = "Age Proportion",
+      main = sprintf(
+        "E. %d Age Comp (%d Otoliths, %s%s)",
+        age_focus_year, aqa_f$NSAMP_AGE[1L], aqa_f$ALK_METHOD[1L],
+        if (!is.na(aqa_f$BootESS_AGE[1L])) sprintf(", ESS=%.0f", aqa_f$BootESS_AGE[1L]) else ""
+      )
+    )
+    graphics::grid(nx = NA, ny = NULL, col = "gray88")
+    nz_e <- which(!is.na(af_f$CI_HI) & !is.na(af_f$CI_LO) & (af_f$CI_HI > af_f$CI_LO + 1e-6))
+    if (length(nz_e) > 0L) {
+      graphics::arrows(
+        bp_e[nz_e], af_f$CI_LO[nz_e], bp_e[nz_e], af_f$CI_HI[nz_e],
+        angle = 90, code = 3, length = 0.038, col = "#0f172a", lwd = 1.7
+      )
+    }
+    if (any(!is.na(af_f$BOOT_MEAN))) {
+      graphics::points(bp_e, af_f$BOOT_MEAN, pch = 18, col = "#d95f02", cex = 1.15)
+      graphics::legend(
+        "topright", legend = c("Point Estimate FREQ", "Bootstrap Mean + 95% CI"),
+        pch = c(15, 18), col = c(grDevices::adjustcolor("#2b5c8f", 0.78), "#d95f02"),
+        bty = "n", cex = 0.76
+      )
+    }
+  } else if (nrow(lf1.1) > 0L) {
+    lfg_f <- lf1.1[YEAR == focus_year]
+    if ("SEX" %in% names(lfg_f)) {
+      lfg_f <- lfg_f[, .(FREQ = sum(FREQ, na.rm = TRUE), BootESS = BootESS[1L]), by = .(GEAR, LENGTH)]
+    }
+    gears_u <- sort(unique(lfg_f$GEAR))
+    g_cols  <- c(TRW = "#1b365d", POT = "#d95f02", HAL = "#15803d")
+    ymax_e  <- max(lfg_f$FREQ, na.rm = TRUE) * 1.20
+    graphics::plot(
+      NULL, xlim = range(lf_f$LENGTH), ylim = c(0, ymax_e),
+      xlab = "Length Bin (cm)", ylab = "Gear Proportion",
+      main = sprintf("E. %d By-Gear Length Compositions", focus_year)
+    )
+    graphics::grid(col = "gray88")
+    leg_g <- character(length(gears_u))
+    for (gi in seq_along(gears_u)) {
+      gr <- gears_u[gi]
+      sg <- lfg_f[GEAR == gr]
+      data.table::setorder(sg, LENGTH)
+      cc <- if (gr %in% names(g_cols)) g_cols[[gr]] else "#334155"
+      graphics::lines(sg$LENGTH, sg$FREQ, lwd = 2.3, lty = gi, col = cc)
+      leg_g[gi] <- sprintf("%s%s", gr, if (!is.na(sg$BootESS[1L])) sprintf(" (ESS=%.0f)", sg$BootESS[1L]) else "")
+    }
+    graphics::legend(
+      "topright", legend = leg_g,
+      col = ifelse(gears_u %in% names(g_cols), g_cols[gears_u], "#334155"),
+      lwd = 2.3, lty = seq_along(gears_u), bty = "n", cex = 0.78
+    )
+  } else {
+    graphics::plot.new()
+    graphics::title(main = "E. No Gear/Age Slices Available")
+  }
+
+  ## ---------------------------------------------------------------------------
+  ## Panel F: Catch-Weighted vs. Raw Mean Length Trajectory Across Years
+  ## ---------------------------------------------------------------------------
+  has_raw_mu <- "MEAN_LEN_RAW" %in% names(lqa) && any(!is.na(lqa$MEAN_LEN_RAW))
+  yrng_f <- range(c(lqa$MEAN_LEN_WT, if (has_raw_mu) lqa$MEAN_LEN_RAW else NULL), na.rm = TRUE)
+  pad_f  <- max(2.5, diff(yrng_f) * 0.22)
+  graphics::plot(
+    lqa$YEAR, lqa$MEAN_LEN_WT, type = if (n_yr > 1L) "b" else "p",
+    pch = 16, lwd = 2.3, col = "#1b365d",
+    ylim = c(yrng_f[1L] - pad_f * 0.6, yrng_f[2L] + pad_f),
+    xaxt = if (n_yr <= 10L) "n" else "s",
+    xlab = "Year", ylab = "Mean Fish Length (cm)",
+    main = "F. Catch-Weighted vs. Raw Mean Length"
+  )
+  if (n_yr <= 10L) graphics::axis(1L, at = lqa$YEAR)
+  graphics::grid(col = "gray88")
+  if (has_raw_mu) {
+    graphics::lines(
+      lqa$YEAR, lqa$MEAN_LEN_RAW, type = if (n_yr > 1L) "b" else "p",
+      pch = 1, lty = 2, lwd = 2.0, col = "#d95f02"
+    )
+  }
+  graphics::points(
+    focus_year, lqa[YEAR == focus_year]$MEAN_LEN_WT[1L],
+    pch = 1, cex = 2.1, lwd = 2.0, col = "#c44e52"
+  )
+  graphics::legend(
+    "topleft",
+    legend = c(
+      "Catch-Weighted (MEAN_LEN_WT)",
+      if (has_raw_mu) "Raw Sample (MEAN_LEN_RAW)" else NULL,
+      sprintf("Panel A Focus Year (%d)", focus_year)
+    ),
+    col = c("#1b365d", if (has_raw_mu) "#d95f02" else NULL, "#c44e52"),
+    pch = c(16, if (has_raw_mu) 1 else NULL, 1),
+    lty = c(1, if (has_raw_mu) 2 else NULL, NA),
+    lwd = 2.0, bty = "n", cex = 0.76
+  )
+
+  if (!is.null(title) && nzchar(title)) {
+    graphics::mtext(title, side = 3L, outer = TRUE, line = 0.5, cex = 1.15, font = 2L, col = "#1b365d")
+  }
+
+  invisible(qa)
 }
