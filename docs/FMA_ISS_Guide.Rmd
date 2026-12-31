@@ -337,6 +337,36 @@ depends directly on year $y$'s cohort abundances $N_{y,a}$. `FMA_ISS()` provides
 
 ---
 
+## Conditional Age-at-Length (`CAAL`) & Conditional Length-at-Age (`CLAA`) (`conditional`)
+
+Setting `conditional = "caal"`, `"claa"`, or `"both"` (with sample-size floor `min_cond_samp`, default `1L`) computes conditional distributions and slice-specific 3-stage bootstrap Input Sample Sizes (`BootESS`) in the same single-pass C kernel (`src/bootstrap_kernel.c`) with zero additional SQL queries.
+
+### 1. Stock Synthesis Conditional Age-at-Length (`CAAL`: $\hat{P}(A = a \mid L \in B_k)$)
+
+For integrated Stock Synthesis models estimating growth internally (`Lbin_lo = Lbin_hi = b_k`), `compute_caal_compositions()` maps aged specimens $i$ onto target length bins $b(l_i) = b_k \in \mathcal{B}$. Within each observed slice $\mathcal{C} = (y, [g,] [x,] b_k)$ satisfying $n_{\mathcal{C}} = \text{NSAMP\_BIN} \ge \text{min\_cond\_samp}$, the empirical conditional age distribution is:
+
+$$\hat{P}_{\mathcal{C}}(A = a \mid L \in b_k) = \frac{n_{\mathcal{C}, a}}{n_{\mathcal{C}}}, \qquad \sum_{a = \text{min\_age}}^{\text{max\_age}} \hat{P}_{\mathcal{C}}(A = a \mid L \in b_k) = 1$$
+
+To prevent over-weighting length bins where multiple otoliths were collected from the same vessel/haul:
+
+* **Multi-Vessel Slices ($V_{\mathcal{C}} \ge 2$)**: Replicate age proportions $\hat{P}_{\mathcal{C}}^{(b)}(A \mid b_k)$ are accumulated directly from the 3-stage (`Vessel -> Haul -> Otolith`) resampled specimen counts in replicate $b$, conditional on $n_{\mathcal{C}}^{(b)} > 0$ (`BOOT_POS_PROP` $= B_{\text{pos}} / B$).
+* **Single-Vessel Slices ($V_{\mathcal{C}} = 1$)**: Borrows a hierarchical ultimate-cluster age-at-length design effect $\hat{d}_{\text{caal}}(\mathcal{C}) = \max(1,\; V_{\text{between}} / V_{\text{SRS}})$ across `(YEAR, GEAR, L_COARSE)` $\rightarrow$ `(YEAR, L_COARSE)` $\rightarrow$ `(GEAR, L_COARSE)` $\rightarrow$ `(YEAR)` $\rightarrow$ `global` (`DEFF_CAAL_BORROW`) and draws from the centered Option A Dirichlet-Multinomial.
+* **Small-Sample Plugin `BootESS` & Degenerate Juvenile Bins**: Because `NSAMP_BIN` in tail length bins is often small ($n_{\mathcal{C}} = 1\text{--}5$, where individual replicates can hit simplex vertices $(1, 0, \dots, 0)$), `calc_cond_iss_from_replicates()` evaluates the Hulson et al. (2012, Eq. 4) / Stewart & Hamel (2014) plugin dispersion ratio $z_b = \sum_a (\hat{P}_{\mathcal{C},a}^{(b)} - \hat{P}_{\mathcal{C},a})^2 / \sum_a \hat{P}_{\mathcal{C},a}(1 - \hat{P}_{\mathcal{C},a})$, caps `BootESS` at `NSAMP_BIN` ($\le n_{\mathcal{C}}$), and assigns $\min(n_{\mathcal{C}}, \max(1, n_{\mathcal{C}} / \hat{d}_{\text{caal}}))$ to deterministic single-age juvenile bins ($\sum_a \hat{P}_a(1 - \hat{P}_a) = 0$).
+
+### 2. Catch-Weighted Conditional Length-at-Age (`CLAA`: $\hat{P}(L \in B_k \mid A = a)$)
+
+Because observer otoliths are frequently subsampled via length-stratified quotas, raw otolith lengths within age $a$ are biased. Instead, `project_alk_age_compositions()` forms the **unbiased 1-cm joint catch-at-(length, age) surface** $\hat{J}_{y}(l, a)$ and inverts via Bayes' rule:
+
+$$\hat{J}_{y}(l, a) = \begin{cases} \hat{p}_{y,l}^{(1\text{cm})}\, \hat{P}_y(A = a \mid l), & \text{ALK\_METHOD} \in \{\text{"annual"}, \text{"pool"}\} \\[6pt] \hat{p}_{y,l}^{(1\text{cm})}\, \dfrac{\hat{G}_{l \mid a}\,\hat{\pi}_{y,a}}{\sum_{a'} \hat{G}_{l \mid a'}\,\hat{\pi}_{y,a'}}, & \text{ALK\_METHOD} = \text{"ialk"} \end{cases}$$
+
+Summing $\hat{J}_y(l, a)$ into target bins $b(l) = b_k \in \mathcal{B}$ and normalizing within each active age class $a$ yields the catch-representative length distribution at age, continuous 1-cm mean length $\bar{L}_{y,a}$, and SD $s_{L \mid a}$:
+
+$$\hat{P}_y(L \in b_k \mid A = a) = \frac{\sum_{l : b(l) = b_k} \hat{J}_y(l, a)}{\sum_{l=1}^{L_{\max}} \hat{J}_y(l, a)}, \qquad \bar{L}_{y,a} = \frac{\sum_{l=1}^{L_{\max}} l\,\hat{J}_y(l, a)}{\sum_{l=1}^{L_{\max}} \hat{J}_y(l, a)}$$
+
+Every bootstrap replicate $b$ recomputes $\hat{J}_y^{(b)}(l, a)$ from the coupled Stage-1 catch-length draw $\hat{\mathbf{p}}_{y}^{(b)}$ and Stage-2 ALK/IALK draw, propagating both fleet school clustering and age-reading uncertainty into each age class's `BootESS`.
+
+---
+
 ## 3-Stage Hierarchical Bootstrap & Option A Variance Borrowing (`boot_ess = TRUE`)
 
 ### Multi-Vessel Strata ($V_s \ge 2$): 3-Stage Non-Parametric Resampling
@@ -437,6 +467,8 @@ FMA_ISS(
 | `alk_borrow` | `character` (`"none"`) | Strategy when a year has `< min_ages` otoliths: `"none"` (omit year), `"ialk"` (Kimura–Chikuni EM iterated inverse ALK), or `"pool"` (multi-year pooled forward ALK). |
 | `min_ages` | `numeric` (`1L`) | Minimum within-year otoliths required for an `"annual"` ALK; years below `min_ages` are omitted (`"none"`) or estimated via `"ialk"` / `"pool"` (`Inf` applies across all years). |
 | `ialk_smooth_sd` | `numeric` (`1.5`) | Gaussian kernel bandwidth (cm) smoothing 1-cm length-at-age columns $\hat{P}(L \mid A)$ in `alk_borrow = "ialk"`. |
+| `conditional` | `character` (`"none"`) | Optional conditional composition mode: `"none"`, `"caal"` ($P(A \mid L_{\text{bin}})$ for SS3), `"claa"` (catch-weighted $P(L_{\text{bin}} \mid A)$), or `"both"`. |
+| `min_cond_samp` | `integer` (`1L`) | Minimum aged specimens required to emit a CAAL length-bin slice or CLAA age-class slice. |
 | `boot_ess` | `logical` (`TRUE`) | When `TRUE`, runs the 3-stage bootstrap (`Vessel -> Haul -> Fish/Otolith`) and populates `BootESS` and `BootESS_VR`. |
 | `boot_n` | `integer` (`500L`) | Number of bootstrap iterations $B$ (`500` recommended for standard runs; `1000` for final assessment tables). |
 | `boot_seed` | `integer` (`NULL`) | Optional random seed passed to `set.seed()` for exact reproducibility across runs. |
@@ -486,6 +518,10 @@ When `AGE = FALSE`, the function returns `list(LF_single, LF_by_gear)` (with `at
    * `MEAN_LEN_WT`, `MEAN_LEN_RAW`, `MEAN_LEN_SHIFT`, `TVD_WT` (`num`): Catch-weighted vs. unweighted raw mean length (cm), signed shift ($\bar{L}_{\text{wt}} - \bar{L}_{\text{raw}}$), and Total Variation Distance ($\frac{1}{2}\sum_k |\hat{p}_k^{\text{wt}} - \hat{p}_k^{\text{raw}}|$).
 4. **`borrowed_deff` (`[[6]]`)**:
    * `YEAR`, `GEAR`, `AREA2`, `MONTH`, `YAGM_NHAUL`, `YAGM_NVESSEL`, `DEFF_BORROW` (borrowed cluster design effect $\hat{d}_{\text{borrow}}(s)$).
+5. **`caal_single` & `caal_by_gear`** *(when `conditional` is `"caal"` or `"both"`)*:
+   * `YEAR`, `[GEAR,]`, `[SEX,]`, `LENGTH` (SS3 `Lbin_lo = Lbin_hi`), `AGE`, `FREQ` ($\hat{P}(A \mid L_{\text{bin}})$, summing to `1.0` per length bin), `NSAMP_BIN`, `NHAUL_BIN`, `NVESSEL_BIN`, `DEFF_CAAL_BORROW`, `BootESS` ($\le \text{NSAMP\_BIN}$), `BootESS_VR`, `BootESS_MC_CV`, `BOOT_POS_PROP`, `BOOT_MEAN`, `BOOT_SD`, `CI_LO`, `CI_HI`.
+6. **`claa_single` & `claa_by_gear`** *(when `conditional` is `"claa"` or `"both"`)*:
+   * `YEAR`, `[GEAR,]`, `[SEX,]`, `AGE`, `LENGTH`, `FREQ` (catch-weighted $\hat{P}(L_{\text{bin}} \mid A)$, summing to `1.0` per age), `CATCH_AGE_PROP`, `MEAN_LEN_AT_AGE`, `SD_LEN_AT_AGE`, `NSAMP_AGE_CLASS`, `ALK_METHOD`, `BootESS`, `BootESS_VR`, `BootESS_MC_CV`, `BOOT_POS_PROP`, `BOOT_MEAN`, `BOOT_SD`, `CI_LO`, `CI_HI`.
 
 ---
 
@@ -936,6 +972,7 @@ par(op2)
 * **`$length_qa`**: Annual single-fleet length composition, catch-coverage, `AVEWT` tier, reweighting-shift, and bootstrap precision diagnostics (`QA_FLAG`).
 * **`$gear_length_qa`**: Gear-stratified (`TRW`, `HAL`, `POT`) length sample sizes, `BootESS`, `ESS_RATIO`, `DEFF_REALIZED`, `ESS_PER_HAUL`, `MAX_ABS_BIAS`, and `MEAN_LEN_WT`—essential for multi-fleet SS3 models (`FltSvy` by gear) to spot a single sparse gear.
 * **`$age_qa`**: Annual coupled ALK age diagnostics (`ALK_METHOD`, `ALK_EXACT_COV`, `BootESS_AGE`, `DEFF_AGE_REALIZED`, `AGE_TO_LEN_ESS`, `BOTTLENECK`, `MEAN_AGE`, `BOOT_MEAN_AGE`, `MAX_ABS_BIAS`, and `QA_FLAG`) when `AGE = TRUE`.
+* **`$caal_qa` & `$claa_qa`**: When `conditional` includes `"caal"` and/or `"claa"`, `fma_diagnose()` automatically adds annual conditional QA tables auditing fleetwide intra-haul age-at-length clustering (`DEFF_CAAL = NSAMP_CAAL / TOTAL_BootESS_CAAL`), single-vessel bin fraction (`PROP_V1_BINS`), positive bootstrap coverage (`MEAN_POS_PROP`), and age-specific length-at-age `MEDIAN_BootESS_CLAA`.
 
 ## 1. Harmonic-Mean vs. Variance-Ratio Consistency (`BootESS` vs. `BootESS_VR`)
 
@@ -1338,6 +1375,16 @@ SS3_FSH_ACOMP_1FLT <- data.frame(
   af_1flt_wide[, -(1:2)],
   check.names = FALSE
 )
+
+# 4B. Optional: Stock Synthesis Conditional Age-at-Length (CAAL, Lbin_lo = Lbin_hi = LENGTH)
+# pcod_caal <- FMA_ISS(raw_data = pcod_raw, SEX = FALSE, len_bins = seq(0.5, 118.5, 2),
+#                      AGE = TRUE, conditional = "caal", boot_ess = TRUE, boot_n = 500L)
+# caal_wide <- dcast(pcod_caal$caal_single, YEAR + LENGTH + BootESS ~ AGE, value.var = "FREQ")
+# SS3_FSH_CAAL_1FLT <- data.frame(
+#   Year = caal_wide$YEAR, Seas = 1L, FltSvy = 1L, Gender = 0L, Part = 0L, Ageerr = 1L,
+#   Lbin_lo = caal_wide$LENGTH, Lbin_hi = caal_wide$LENGTH,
+#   Nsamp = round(caal_wide$BootESS, 2), caal_wide[, -(1:3)], check.names = FALSE
+# )
 
 # 5. Review full QA diagnostics & archive confidential run output safely
 pcod_qa <- fma_diagnose(pcod_comp)

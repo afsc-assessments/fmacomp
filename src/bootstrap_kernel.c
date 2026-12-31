@@ -4,8 +4,9 @@
  * Author: Steve Barbeaux (NOAA Fisheries, Alaska Fisheries Science Center)
  * License: CC0-1.0 (U.S. Government Public Domain)
  *
- * High-performance C kernel for 3-stage hierarchical fishery length & ALK/IALK
- * age bootstrap (`Vessel -> Haul -> Fish/Otolith`) with Option A centered
+ * High-performance C kernel for 3-stage hierarchical fishery length, marginal
+ * ALK/IALK age, Conditional Age-at-Length (CAAL), and Conditional Length-at-Age
+ * (CLAA) bootstrap (`Vessel -> Haul -> Fish/Otolith`) with Option A centered
  * Dirichlet-Multinomial variance borrowing on single-vessel/single-haul strata.
  * =============================================================================
  */
@@ -18,7 +19,7 @@
 #include <math.h>
 #include <string.h>
 
-/* Normalize positive probabilities into `out` and call Rmath `rmultinom` */
+/* Normalize positive probabilities into `tmp_p` and call Rmath `rmultinom` */
 static void draw_multinom_norm_c(int n_draw, const double *prb, int m,
                                  double *tmp_p, int *out_cnt) {
     if (m <= 0) return;
@@ -80,6 +81,28 @@ static void draw_dirichlet_multinom_c(int n_fish, const double *q_pos, int m,
     for (int j = 0; j < m; j++) tmp_p[j] /= sg;
     rmultinom(n_int, tmp_p, m, tmp_cnt);
     for (int j = 0; j < m; j++) out_q[j] = (double)tmp_cnt[j] / (double)n_int;
+}
+
+/* Option A DM draw on full vector `phat` (restricting RNG to positive support) */
+static void draw_dm_full_vec_c(int n_samp, const double *phat, int K,
+                               double deff, double *dst, int *pos_idx,
+                               double *q_pos, double *out_q,
+                               double *tmp_p, int *tmp_cnt) {
+    memset(dst, 0, (size_t)K * sizeof(double));
+    int m = 0;
+    double sp = 0.0;
+    for (int a = 0; a < K; a++) {
+        if (phat[a] > 0.0) {
+            pos_idx[m] = a;
+            q_pos[m]   = phat[a];
+            sp        += phat[a];
+            m++;
+        }
+    }
+    if (m <= 0 || sp <= 0.0) return;
+    for (int j = 0; j < m; j++) q_pos[j] /= sp;
+    draw_dirichlet_multinom_c(n_samp, q_pos, m, deff, out_q, tmp_p, tmp_cnt);
+    for (int j = 0; j < m; j++) dst[pos_idx[j]] = out_q[j];
 }
 
 /* Row-normalize row-major (nrow x K) count matrix with optional fallback */
@@ -193,6 +216,93 @@ static void project_forward_alk_c(const double *p_raw, int max_raw_len, int K,
     if (sa > 0.0) {
         double inv_sa = 1.0 / sa;
         for (int i = 0; i < n_age_cells; i++) out_age[i] *= inv_sa;
+    }
+}
+
+/* Accumulate binned CLAA joint surface J_bin[sx, k_bin, age] and write active slices
+ * `mode_ialk == 0`: uses forward ALK (`prob_base`, `prob_s1`, `prob_s2`)
+ * `mode_ialk == 1`: uses inverse key (`G_base`, `G_s1`, `G_s2`) + converged `pi_age`
+ */
+static void project_claa_slices_c(const double *p_raw, int max_raw_len,
+                                  int K_bins, int K_ages, int use_sex,
+                                  const int *raw_to_bin, int mode_ialk,
+                                  const double *prob_base, const double *prob_s1, const double *prob_s2,
+                                  const double *G_base, const double *G_s1, const double *G_s2,
+                                  const double *pi_age,
+                                  int n_slices, const int *sl_out, const int *sl_sex, const int *sl_age,
+                                  double **ptr_boot_claa, int b_col, double *jbin_buf) {
+    if (n_slices <= 0) return;
+    int n_sx = use_sex ? 3 : 1;
+    size_t ka_sz = (size_t)K_bins * K_ages;
+    memset(jbin_buf, 0, (size_t)n_sx * ka_sz * sizeof(double));
+
+    for (int sx = 0; sx < n_sx; sx++) {
+        const double *p_sl = use_sex ? (p_raw + (size_t)sx * max_raw_len) : p_raw;
+        double *jb_sl = jbin_buf + (size_t)sx * ka_sz;
+
+        if (!mode_ialk) {
+            const double *pr_mat = prob_base;
+            if (use_sex) {
+                if (sx == 0) pr_mat = prob_s1;
+                else if (sx == 1) pr_mat = prob_s2;
+            }
+            for (int l = 0; l < max_raw_len; l++) {
+                double pl = p_sl[l];
+                if (pl > 0.0) {
+                    int kb = raw_to_bin[l];
+                    const double *prow = &pr_mat[(size_t)l * K_ages];
+                    double *jrow = &jb_sl[(size_t)kb * K_ages];
+                    for (int a = 0; a < K_ages; a++) jrow[a] += pl * prow[a];
+                }
+            }
+        } else {
+            const double *G_mat = G_base;
+            const double *pi_sl = use_sex ? (pi_age + (size_t)sx * K_ages) : pi_age;
+            if (use_sex) {
+                if (sx == 0) G_mat = G_s1;
+                else if (sx == 1) G_mat = G_s2;
+            }
+            double sum_pi = 0.0;
+            for (int a = 0; a < K_ages; a++) sum_pi += pi_sl[a];
+            if (sum_pi <= 0.0) continue;
+
+            for (int l = 0; l < max_raw_len; l++) {
+                double pl = p_sl[l];
+                if (pl > 0.0) {
+                    const double *Grow = &G_mat[(size_t)l * K_ages];
+                    double denom = 0.0;
+                    for (int a = 0; a < K_ages; a++) denom += Grow[a] * pi_sl[a];
+                    if (denom > 1e-30) {
+                        int kb = raw_to_bin[l];
+                        double ratio = pl / denom;
+                        double *jrow = &jb_sl[(size_t)kb * K_ages];
+                        for (int a = 0; a < K_ages; a++) {
+                            jrow[a] += ratio * Grow[a] * pi_sl[a];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (int s_i = 0; s_i < n_slices; s_i++) {
+        int out_idx = sl_out[s_i];
+        int sx_i    = use_sex ? sl_sex[s_i] : 0;
+        int ag_i    = sl_age[s_i];
+        if (sx_i < 0 || sx_i >= n_sx || ag_i < 0 || ag_i >= K_ages) continue;
+
+        const double *jb_sl = jbin_buf + (size_t)sx_i * ka_sz;
+        double col_sum = 0.0;
+        for (int kb = 0; kb < K_bins; kb++) {
+            col_sum += jb_sl[(size_t)kb * K_ages + ag_i];
+        }
+        if (col_sum > 1e-15) {
+            double inv_cs = 1.0 / col_sum;
+            double *dst = &ptr_boot_claa[out_idx][(size_t)b_col * K_bins];
+            for (int kb = 0; kb < K_bins; kb++) {
+                dst[kb] = jb_sl[(size_t)kb * K_ages + ag_i] * inv_cs;
+            }
+        }
     }
 }
 
@@ -368,7 +478,7 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
 
     int n_total_hauls = LENGTH(VECTOR_ELT(args, 17));
 
-    /* Unpack optional age hierarchy parameters */
+    /* Unpack optional age & conditional (CAAL / CLAA) hierarchy parameters */
     int max_raw_len = 0, n_raw_cells = 0, K_ages = 0, n_age_cells = 0, n_coarse = 0;
     int alk_by_gear = 1, alk_borrow_code = 0, ialk_max_iter = 200;
     double ialk_tol = 1e-7;
@@ -387,6 +497,25 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
     const int *bor_af_yi = NULL, *bor_lf_yi = NULL;
     const int *afg_bor_out_idx = NULL, *afg_bor_gear_id = NULL, *afg_bor_lf_gi = NULL;
     int n_age_hauls = 0;
+
+    int do_caal = 0, do_claa = 0, K_bins = 0;
+    const int *raw_to_bin = NULL;
+    int n_caal_s = 0, n_caal_s_v1 = 0, n_caal_g = 0, n_caal_g_v1 = 0;
+    const int *spec_caal_s_start = NULL, *spec_caal_s_count = NULL;
+    const int *caal_s_mv_out = NULL, *caal_s_mv_sex = NULL, *caal_s_mv_bin = NULL;
+    const int *caal_s_v1_out = NULL, *caal_s_v1_nsamp = NULL;
+    const double *caal_s_v1_deff = NULL, *caal_s_v1_phat = NULL;
+
+    const int *spec_caal_g_start = NULL, *spec_caal_g_count = NULL;
+    const int *caal_g_mv_out = NULL, *caal_g_mv_gear = NULL, *caal_g_mv_sex = NULL, *caal_g_mv_bin = NULL;
+    const int *caal_g_v1_out = NULL, *caal_g_v1_nsamp = NULL;
+    const double *caal_g_v1_deff = NULL, *caal_g_v1_phat = NULL;
+
+    int n_claa_s = 0, n_claa_g = 0;
+    const int *afy_claa_s_start = NULL, *afy_claa_s_count = NULL;
+    const int *claa_s_out = NULL, *claa_s_sex = NULL, *claa_s_age = NULL;
+    const int *afg_claa_g_start = NULL, *afg_claa_g_count = NULL;
+    const int *claa_g_out = NULL, *claa_g_sex = NULL, *claa_g_age = NULL;
 
     if (has_age_boot) {
         SEXP aa = VECTOR_ELT(args, 23);
@@ -436,17 +565,65 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
         afg_bor_out_idx = INTEGER(VECTOR_ELT(aa, 39));
         afg_bor_gear_id = INTEGER(VECTOR_ELT(aa, 40));
         afg_bor_lf_gi   = INTEGER(VECTOR_ELT(aa, 41));
+
+        if (LENGTH(aa) >= 79) {
+            do_caal = INTEGER(VECTOR_ELT(aa, 42))[0];
+            do_claa = INTEGER(VECTOR_ELT(aa, 43))[0];
+            K_bins  = INTEGER(VECTOR_ELT(aa, 44))[0];
+            raw_to_bin = INTEGER(VECTOR_ELT(aa, 45));
+
+            n_caal_s          = INTEGER(VECTOR_ELT(aa, 46))[0];
+            spec_caal_s_start = INTEGER(VECTOR_ELT(aa, 47));
+            spec_caal_s_count = INTEGER(VECTOR_ELT(aa, 48));
+            caal_s_mv_out     = INTEGER(VECTOR_ELT(aa, 49));
+            caal_s_mv_sex     = INTEGER(VECTOR_ELT(aa, 50));
+            caal_s_mv_bin     = INTEGER(VECTOR_ELT(aa, 51));
+            n_caal_s_v1       = LENGTH(VECTOR_ELT(aa, 52));
+            caal_s_v1_out     = INTEGER(VECTOR_ELT(aa, 52));
+            caal_s_v1_nsamp   = INTEGER(VECTOR_ELT(aa, 53));
+            caal_s_v1_deff    = REAL(VECTOR_ELT(aa, 54));
+            caal_s_v1_phat    = REAL(VECTOR_ELT(aa, 55));
+
+            n_caal_g          = INTEGER(VECTOR_ELT(aa, 56))[0];
+            spec_caal_g_start = INTEGER(VECTOR_ELT(aa, 57));
+            spec_caal_g_count = INTEGER(VECTOR_ELT(aa, 58));
+            caal_g_mv_out     = INTEGER(VECTOR_ELT(aa, 59));
+            caal_g_mv_gear    = INTEGER(VECTOR_ELT(aa, 60));
+            caal_g_mv_sex     = INTEGER(VECTOR_ELT(aa, 61));
+            caal_g_mv_bin     = INTEGER(VECTOR_ELT(aa, 62));
+            n_caal_g_v1       = LENGTH(VECTOR_ELT(aa, 63));
+            caal_g_v1_out     = INTEGER(VECTOR_ELT(aa, 63));
+            caal_g_v1_nsamp   = INTEGER(VECTOR_ELT(aa, 64));
+            caal_g_v1_deff    = REAL(VECTOR_ELT(aa, 65));
+            caal_g_v1_phat    = REAL(VECTOR_ELT(aa, 66));
+
+            n_claa_s         = INTEGER(VECTOR_ELT(aa, 67))[0];
+            afy_claa_s_start = INTEGER(VECTOR_ELT(aa, 68));
+            afy_claa_s_count = INTEGER(VECTOR_ELT(aa, 69));
+            claa_s_out       = INTEGER(VECTOR_ELT(aa, 70));
+            claa_s_sex       = INTEGER(VECTOR_ELT(aa, 71));
+            claa_s_age       = INTEGER(VECTOR_ELT(aa, 72));
+
+            n_claa_g         = INTEGER(VECTOR_ELT(aa, 73))[0];
+            afg_claa_g_start = INTEGER(VECTOR_ELT(aa, 74));
+            afg_claa_g_count = INTEGER(VECTOR_ELT(aa, 75));
+            claa_g_out       = INTEGER(VECTOR_ELT(aa, 76));
+            claa_g_sex       = INTEGER(VECTOR_ELT(aa, 77));
+            claa_g_age       = INTEGER(VECTOR_ELT(aa, 78));
+        }
     }
 
-    /* Allocate output lists & matrices */
-    SEXP ret = PROTECT(allocVector(VECSXP, 4));
+    /* Allocate output lists & matrices (8 elements: LF_y, LF_yg, AF_y, AF_yg, CAAL_s, CAAL_g, CLAA_s, CLAA_g) */
+    SEXP ret = PROTECT(allocVector(VECSXP, 8));
+    for (int i = 0; i < 8; i++) SET_VECTOR_ELT(ret, i, R_NilValue);
+
     SEXP out_boot_y  = PROTECT(allocVector(VECSXP, n_years));
     SEXP out_boot_yg = PROTECT(allocVector(VECSXP, n_yg));
     SET_VECTOR_ELT(ret, 0, out_boot_y);
     SET_VECTOR_ELT(ret, 1, out_boot_yg);
 
-    double **ptr_boot_y  = (double **)R_alloc((size_t)n_years, sizeof(double *));
-    double **ptr_boot_yg = (double **)R_alloc((size_t)n_yg,    sizeof(double *));
+    double **ptr_boot_y  = (double **)R_alloc((size_t)(n_years > 0 ? n_years : 1), sizeof(double *));
+    double **ptr_boot_yg = (double **)R_alloc((size_t)(n_yg    > 0 ? n_yg    : 1), sizeof(double *));
     for (int i = 0; i < n_years; i++) {
         SEXP m = allocMatrix(REALSXP, n_cells, B);
         SET_VECTOR_ELT(out_boot_y, i, m);
@@ -460,8 +637,13 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
         memset(ptr_boot_yg[i], 0, (size_t)n_cells * B * sizeof(double));
     }
 
-    double **ptr_boot_ay  = NULL;
-    double **ptr_boot_ayg = NULL;
+    double **ptr_boot_ay     = NULL;
+    double **ptr_boot_ayg    = NULL;
+    double **ptr_boot_caal_s = NULL;
+    double **ptr_boot_caal_g = NULL;
+    double **ptr_boot_claa_s = NULL;
+    double **ptr_boot_claa_g = NULL;
+
     if (has_age_boot) {
         SEXP out_boot_ay  = PROTECT(allocVector(VECSXP, n_af_years));
         SEXP out_boot_ayg = PROTECT(allocVector(VECSXP, n_af_yg));
@@ -482,9 +664,52 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
             memset(ptr_boot_ayg[i], 0, (size_t)n_age_cells * B * sizeof(double));
         }
         UNPROTECT(2);
-    } else {
-        SET_VECTOR_ELT(ret, 2, R_NilValue);
-        SET_VECTOR_ELT(ret, 3, R_NilValue);
+
+        if (do_caal) {
+            SEXP out_cs = PROTECT(allocVector(VECSXP, n_caal_s));
+            SEXP out_cg = PROTECT(allocVector(VECSXP, n_caal_g));
+            SET_VECTOR_ELT(ret, 4, out_cs);
+            SET_VECTOR_ELT(ret, 5, out_cg);
+            ptr_boot_caal_s = (double **)R_alloc((size_t)(n_caal_s > 0 ? n_caal_s : 1), sizeof(double *));
+            ptr_boot_caal_g = (double **)R_alloc((size_t)(n_caal_g > 0 ? n_caal_g : 1), sizeof(double *));
+            size_t sz_caal = (size_t)K_ages * B;
+            for (int i = 0; i < n_caal_s; i++) {
+                SEXP m = allocMatrix(REALSXP, K_ages, B);
+                SET_VECTOR_ELT(out_cs, i, m);
+                ptr_boot_caal_s[i] = REAL(m);
+                for (size_t z = 0; z < sz_caal; z++) ptr_boot_caal_s[i][z] = -1.0;
+            }
+            for (int i = 0; i < n_caal_g; i++) {
+                SEXP m = allocMatrix(REALSXP, K_ages, B);
+                SET_VECTOR_ELT(out_cg, i, m);
+                ptr_boot_caal_g[i] = REAL(m);
+                for (size_t z = 0; z < sz_caal; z++) ptr_boot_caal_g[i][z] = -1.0;
+            }
+            UNPROTECT(2);
+        }
+
+        if (do_claa) {
+            SEXP out_ls = PROTECT(allocVector(VECSXP, n_claa_s));
+            SEXP out_lg = PROTECT(allocVector(VECSXP, n_claa_g));
+            SET_VECTOR_ELT(ret, 6, out_ls);
+            SET_VECTOR_ELT(ret, 7, out_lg);
+            ptr_boot_claa_s = (double **)R_alloc((size_t)(n_claa_s > 0 ? n_claa_s : 1), sizeof(double *));
+            ptr_boot_claa_g = (double **)R_alloc((size_t)(n_claa_g > 0 ? n_claa_g : 1), sizeof(double *));
+            size_t sz_claa = (size_t)K_bins * B;
+            for (int i = 0; i < n_claa_s; i++) {
+                SEXP m = allocMatrix(REALSXP, K_bins, B);
+                SET_VECTOR_ELT(out_ls, i, m);
+                ptr_boot_claa_s[i] = REAL(m);
+                for (size_t z = 0; z < sz_claa; z++) ptr_boot_claa_s[i][z] = -1.0;
+            }
+            for (int i = 0; i < n_claa_g; i++) {
+                SEXP m = allocMatrix(REALSXP, K_bins, B);
+                SET_VECTOR_ELT(out_lg, i, m);
+                ptr_boot_claa_g[i] = REAL(m);
+                for (size_t z = 0; z < sz_claa; z++) ptr_boot_claa_g[i][z] = -1.0;
+            }
+            UNPROTECT(2);
+        }
     }
 
     /* Determine max scratch sizes across vessels, hauls, and haul support cells */
@@ -501,6 +726,7 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
         if (mh > max_m) max_m = mh;
     }
     if (has_age_boot) {
+        if (K_ages > max_m) max_m = K_ages;
         int n_age_yg = LENGTH(VECTOR_ELT(VECTOR_ELT(args, 23), 17));
         for (int ag = 0; ag < n_age_yg; ag++) {
             if (ag_v_count[ag] > max_v) max_v = ag_v_count[ag];
@@ -521,11 +747,13 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
     int    *m_h_buf = (int *)   R_alloc((size_t)max_h,  sizeof(int));
     double *tmp_prb = (double *)R_alloc((size_t)max_m,  sizeof(double));
     double *tmp_q   = (double *)R_alloc((size_t)max_m,  sizeof(double));
+    double *tmp_q2  = (double *)R_alloc((size_t)max_m,  sizeof(double));
     int    *tmp_cnt = (int *)   R_alloc((size_t)max_m,  sizeof(int));
+    int    *tmp_idx = (int *)   R_alloc((size_t)max_m,  sizeof(int));
 
-    double *y_mat   = (double *)R_alloc((size_t)n_cells * n_years, sizeof(double));
-    double *yg_mat  = (double *)R_alloc((size_t)n_cells * n_yg,    sizeof(double));
-    double *q_s_num = (double *)R_alloc((size_t)n_cells,           sizeof(double));
+    double *y_mat   = (double *)R_alloc((size_t)(n_cells * n_years > 0 ? n_cells * n_years : 1), sizeof(double));
+    double *yg_mat  = (double *)R_alloc((size_t)(n_cells * n_yg    > 0 ? n_cells * n_yg    : 1), sizeof(double));
+    double *q_s_num = (double *)R_alloc((size_t)(n_cells > 0 ? n_cells : 1), sizeof(double));
 
     double *y_raw_mat = NULL, *yg_raw_mat = NULL, *q_raw_num = NULL;
     double *cnt_y = NULL, *cnt_yc = NULL, *cnt_ys = NULL, *cnt_yg = NULL, *cnt_ygs = NULL;
@@ -534,8 +762,9 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
     double *prob_g = NULL, *fb1 = NULL, *fb2 = NULL, *pg1 = NULL, *pg2 = NULL;
     double *G_all = NULL, *G_s1 = NULL, *G_s2 = NULL, *Gg = NULL, *Ggs1 = NULL, *Ggs2 = NULL;
     double *col_n_buf = NULL, *sm_col_buf = NULL, *p_pos_buf = NULL, *pi_vec_buf = NULL, *pi_new_buf = NULL, *tmp_k_buf = NULL;
+    double *caal_bin_cnt = NULL, *claa_jbin_buf = NULL;
     int    *pos_rows_buf = NULL, *act_idx_buf = NULL, *pos_l_buf = NULL;
-    size_t lk_sz = 0;
+    size_t lk_sz = 0, bk_sz = 0;
 
     if (has_age_boot) {
         lk_sz = (size_t)max_raw_len * K_ages;
@@ -549,6 +778,15 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
         if (use_sex) {
             cnt_ys  = (double *)R_alloc(2 * lk_sz, sizeof(double));
             cnt_ygs = (double *)R_alloc(6 * lk_sz, sizeof(double));
+        }
+
+        if (do_caal && K_bins > 0) {
+            bk_sz = (size_t)K_bins * K_ages;
+            /* Hold binned counts: [unsexed/total (1), F/M (2 if sexed), 3 gears total (3), 3 gears F/M (6 if sexed)] */
+            caal_bin_cnt = (double *)R_alloc((use_sex ? 12 : 4) * bk_sz, sizeof(double));
+        }
+        if (do_claa && K_bins > 0) {
+            claa_jbin_buf = (double *)R_alloc((size_t)(use_sex ? 3 : 1) * K_bins * K_ages, sizeof(double));
         }
 
         if (alk_borrow_code > 0 && n_borrow_years > 0) {
@@ -576,16 +814,16 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
         }
 
         if (alk_borrow_code == 2 && n_borrow_years > 0) {
-            G_all      = (double *)R_alloc(lk_sz, sizeof(double));
-            Gg         = (double *)R_alloc(lk_sz, sizeof(double));
-            col_n_buf  = (double *)R_alloc((size_t)K_ages, sizeof(double));
-            sm_col_buf = (double *)R_alloc((size_t)max_raw_len, sizeof(double));
-            p_pos_buf  = (double *)R_alloc((size_t)max_raw_len, sizeof(double));
-            pi_vec_buf = (double *)R_alloc((size_t)K_ages, sizeof(double));
-            pi_new_buf = (double *)R_alloc((size_t)K_ages, sizeof(double));
-            tmp_k_buf  = (double *)R_alloc((size_t)K_ages, sizeof(double));
-            act_idx_buf = (int *)  R_alloc((size_t)K_ages, sizeof(int));
-            pos_l_buf   = (int *)  R_alloc((size_t)max_raw_len, sizeof(int));
+            G_all       = (double *)R_alloc(lk_sz, sizeof(double));
+            Gg          = (double *)R_alloc(lk_sz, sizeof(double));
+            col_n_buf   = (double *)R_alloc((size_t)K_ages, sizeof(double));
+            sm_col_buf  = (double *)R_alloc((size_t)max_raw_len, sizeof(double));
+            p_pos_buf   = (double *)R_alloc((size_t)max_raw_len, sizeof(double));
+            pi_vec_buf  = (double *)R_alloc((size_t)K_ages, sizeof(double));
+            pi_new_buf  = (double *)R_alloc((size_t)K_ages, sizeof(double));
+            tmp_k_buf   = (double *)R_alloc((size_t)K_ages, sizeof(double));
+            act_idx_buf = (int *)   R_alloc((size_t)K_ages, sizeof(int));
+            pos_l_buf   = (int *)   R_alloc((size_t)max_raw_len, sizeof(int));
             if (use_sex) {
                 G_s1 = (double *)R_alloc(lk_sz, sizeof(double));
                 G_s2 = (double *)R_alloc(lk_sz, sizeof(double));
@@ -801,7 +1039,7 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
         }
 
         /* -------------------------------------------------------------------
-         * Stage B: Coupled 3-Stage Age Resampling + Annual/Pooled/IALK Projection
+         * Stage B: Coupled 3-Stage Age Resampling + Marginal / CAAL / CLAA
          * ------------------------------------------------------------------- */
         if (has_age_boot) {
             for (int yi = 0; yi < n_years; yi++) {
@@ -834,7 +1072,8 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
 
             for (int sy = 0; sy < n_spec_years; sy++) {
                 int is_ann = spec_is_annual[sy];
-                if (!is_ann && !need_pool_boot) continue;
+                int has_caal_sy = do_caal && ((spec_caal_s_count[sy] > 0) || (spec_caal_g_count[sy] > 0));
+                if (!is_ann && !need_pool_boot && !has_caal_sy) continue;
 
                 memset(cnt_y,  0, lk_sz * sizeof(double));
                 memset(cnt_yg, 0, 3 * lk_sz * sizeof(double));
@@ -917,6 +1156,104 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
                     }
                 }
 
+                /* Populate multi-vessel CAAL slices for specimen year `sy` */
+                if (has_caal_sy) {
+                    int n_tot_bufs = use_sex ? 12 : 4;
+                    memset(caal_bin_cnt, 0, (size_t)n_tot_bufs * bk_sz * sizeof(double));
+                    double *cb_y = caal_bin_cnt;
+                    double *cb_g = caal_bin_cnt + bk_sz; /* 3 gears: +bk_sz, +2*bk_sz, +3*bk_sz */
+                    double *cb_ys = use_sex ? (caal_bin_cnt + 4 * bk_sz) : NULL; /* F, M */
+                    double *cb_ygs = use_sex ? (caal_bin_cnt + 6 * bk_sz) : NULL; /* 3 gears * 2 sexes */
+
+                    for (int l = 0; l < max_raw_len; l++) {
+                        int kb = raw_to_bin[l];
+                        size_t src_off = (size_t)l * K_ages;
+                        size_t dst_off = (size_t)kb * K_ages;
+                        for (int a = 0; a < K_ages; a++) {
+                            cb_y[dst_off + a] += cnt_y[src_off + a];
+                        }
+                        for (int g = 0; g < 3; g++) {
+                            const double *sg_ptr = &cnt_yg[(size_t)g * lk_sz + src_off];
+                            double *dg_ptr = &cb_g[(size_t)g * bk_sz + dst_off];
+                            for (int a = 0; a < K_ages; a++) dg_ptr[a] += sg_ptr[a];
+                        }
+                        if (use_sex) {
+                            for (int a = 0; a < K_ages; a++) {
+                                cb_ys[dst_off + a]         += cnt_ys[src_off + a];
+                                cb_ys[bk_sz + dst_off + a] += cnt_ys[lk_sz + src_off + a];
+                            }
+                            for (int g = 0; g < 3; g++) {
+                                const double *sgs0 = &cnt_ygs[(size_t)(g * 2) * lk_sz + src_off];
+                                const double *sgs1 = &cnt_ygs[(size_t)(g * 2 + 1) * lk_sz + src_off];
+                                double *dgs0 = &cb_ygs[(size_t)(g * 2) * bk_sz + dst_off];
+                                double *dgs1 = &cb_ygs[(size_t)(g * 2 + 1) * bk_sz + dst_off];
+                                for (int a = 0; a < K_ages; a++) {
+                                    dgs0[a] += sgs0[a];
+                                    dgs1[a] += sgs1[a];
+                                }
+                            }
+                        }
+                    }
+
+                    int cs_beg = spec_caal_s_start[sy];
+                    int cs_cnt = spec_caal_s_count[sy];
+                    for (int k = 0; k < cs_cnt; k++) {
+                        int idx = cs_beg + k;
+                        int out_i = caal_s_mv_out[idx];
+                        int sx_i  = caal_s_mv_sex[idx];
+                        int kb_i  = caal_s_mv_bin[idx];
+                        size_t off = (size_t)kb_i * K_ages;
+                        double rs = 0.0;
+                        for (int a = 0; a < K_ages; a++) {
+                            double v = 0.0;
+                            if (!use_sex || sx_i < 0) v = cb_y[off + a];
+                            else if (sx_i == 0) v = cb_ys[off + a];
+                            else if (sx_i == 1) v = cb_ys[bk_sz + off + a];
+                            else v = cb_y[off + a] - cb_ys[off + a] - cb_ys[bk_sz + off + a];
+                            if (v < 0.0) v = 0.0;
+                            tmp_q[a] = v;
+                            rs += v;
+                        }
+                        if (rs > 0.0) {
+                            double inv_rs = 1.0 / rs;
+                            double *dst = &ptr_boot_caal_s[out_i][(size_t)b * K_ages];
+                            for (int a = 0; a < K_ages; a++) dst[a] = tmp_q[a] * inv_rs;
+                        }
+                    }
+
+                    int cg_beg = spec_caal_g_start[sy];
+                    int cg_cnt = spec_caal_g_count[sy];
+                    for (int k = 0; k < cg_cnt; k++) {
+                        int idx = cg_beg + k;
+                        int out_i = caal_g_mv_out[idx];
+                        int gr_i  = caal_g_mv_gear[idx];
+                        int sx_i  = caal_g_mv_sex[idx];
+                        int kb_i  = caal_g_mv_bin[idx];
+                        size_t off = (size_t)kb_i * K_ages;
+                        const double *g_tot = &cb_g[(size_t)gr_i * bk_sz + off];
+                        double rs = 0.0;
+                        for (int a = 0; a < K_ages; a++) {
+                            double v = 0.0;
+                            if (!use_sex || sx_i < 0) v = g_tot[a];
+                            else if (sx_i == 0) v = cb_ygs[(size_t)(gr_i * 2) * bk_sz + off + a];
+                            else if (sx_i == 1) v = cb_ygs[(size_t)(gr_i * 2 + 1) * bk_sz + off + a];
+                            else {
+                                v = g_tot[a]
+                                    - cb_ygs[(size_t)(gr_i * 2) * bk_sz + off + a]
+                                    - cb_ygs[(size_t)(gr_i * 2 + 1) * bk_sz + off + a];
+                            }
+                            if (v < 0.0) v = 0.0;
+                            tmp_q[a] = v;
+                            rs += v;
+                        }
+                        if (rs > 0.0) {
+                            double inv_rs = 1.0 / rs;
+                            double *dst = &ptr_boot_caal_g[out_i][(size_t)b * K_ages];
+                            for (int a = 0; a < K_ages; a++) dst[a] = tmp_q[a] * inv_rs;
+                        }
+                    }
+                }
+
                 if (need_pool_boot) {
                     for (size_t i = 0; i < lk_sz; i++) pool_cnt_all[i] += cnt_y[i];
                     for (size_t i = 0; i < 3 * lk_sz; i++) pool_cnt_g[i] += cnt_yg[i];
@@ -955,6 +1292,16 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
                                       prob_y, prob_ys1, prob_ys2,
                                       &ptr_boot_ay[af_yi][(size_t)b * n_age_cells]);
 
+                if (do_claa && afy_claa_s_count[af_yi] > 0) {
+                    int st = afy_claa_s_start[af_yi];
+                    project_claa_slices_c(&y_raw_mat[(size_t)yi_lf * n_raw_cells],
+                                          max_raw_len, K_bins, K_ages, use_sex, raw_to_bin, 0,
+                                          prob_y, prob_ys1, prob_ys2, NULL, NULL, NULL, NULL,
+                                          afy_claa_s_count[af_yi],
+                                          &claa_s_out[st], &claa_s_sex[st], &claa_s_age[st],
+                                          ptr_boot_claa_s, b, claa_jbin_buf);
+                }
+
                 int afg_beg = spec_afg_start[sy];
                 int afg_cnt = spec_afg_count[sy];
                 for (int k = 0; k < afg_cnt; k++) {
@@ -975,6 +1322,15 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
                                               max_raw_len, K_ages, 0,
                                               pg_base, NULL, NULL,
                                               &ptr_boot_ayg[out_gi][(size_t)b * n_age_cells]);
+                        if (do_claa && afg_claa_g_count[out_gi] > 0) {
+                            int stg = afg_claa_g_start[out_gi];
+                            project_claa_slices_c(&yg_raw_mat[(size_t)lf_gi * n_raw_cells],
+                                                  max_raw_len, K_bins, K_ages, 0, raw_to_bin, 0,
+                                                  pg_base, NULL, NULL, NULL, NULL, NULL, NULL,
+                                                  afg_claa_g_count[out_gi],
+                                                  &claa_g_out[stg], &claa_g_sex[stg], &claa_g_age[stg],
+                                                  ptr_boot_claa_g, b, claa_jbin_buf);
+                        }
                     } else {
                         const double *s1_use = prob_ys1;
                         const double *s2_use = prob_ys2;
@@ -990,6 +1346,15 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
                                               max_raw_len, K_ages, 1,
                                               pg_base, s1_use, s2_use,
                                               &ptr_boot_ayg[out_gi][(size_t)b * n_age_cells]);
+                        if (do_claa && afg_claa_g_count[out_gi] > 0) {
+                            int stg = afg_claa_g_start[out_gi];
+                            project_claa_slices_c(&yg_raw_mat[(size_t)lf_gi * n_raw_cells],
+                                                  max_raw_len, K_bins, K_ages, 1, raw_to_bin, 0,
+                                                  pg_base, s1_use, s2_use, NULL, NULL, NULL, NULL,
+                                                  afg_claa_g_count[out_gi],
+                                                  &claa_g_out[stg], &claa_g_sex[stg], &claa_g_age[stg],
+                                                  ptr_boot_claa_g, b, claa_jbin_buf);
+                        }
                     }
                 }
             }
@@ -1028,6 +1393,15 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
                                                       max_raw_len, K_ages, use_sex,
                                                       prob_y, prob_ys1, prob_ys2,
                                                       &ptr_boot_ay[af_yi][(size_t)b * n_age_cells]);
+                                if (do_claa && afy_claa_s_count[af_yi] > 0) {
+                                    int st = afy_claa_s_start[af_yi];
+                                    project_claa_slices_c(&y_raw_mat[(size_t)yi_lf * n_raw_cells],
+                                                          max_raw_len, K_bins, K_ages, use_sex, raw_to_bin, 0,
+                                                          prob_y, prob_ys1, prob_ys2, NULL, NULL, NULL, NULL,
+                                                          afy_claa_s_count[af_yi],
+                                                          &claa_s_out[st], &claa_s_sex[st], &claa_s_age[st],
+                                                          ptr_boot_claa_s, b, claa_jbin_buf);
+                                }
                             }
                         }
                         for (int k = 0; k < n_bor_afg; k++) {
@@ -1047,6 +1421,15 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
                                                       max_raw_len, K_ages, 0,
                                                       pg_base, NULL, NULL,
                                                       &ptr_boot_ayg[out_gi][(size_t)b * n_age_cells]);
+                                if (do_claa && afg_claa_g_count[out_gi] > 0) {
+                                    int stg = afg_claa_g_start[out_gi];
+                                    project_claa_slices_c(&yg_raw_mat[(size_t)lf_gi * n_raw_cells],
+                                                          max_raw_len, K_bins, K_ages, 0, raw_to_bin, 0,
+                                                          pg_base, NULL, NULL, NULL, NULL, NULL, NULL,
+                                                          afg_claa_g_count[out_gi],
+                                                          &claa_g_out[stg], &claa_g_sex[stg], &claa_g_age[stg],
+                                                          ptr_boot_claa_g, b, claa_jbin_buf);
+                                }
                             } else {
                                 const double *s1_use = prob_ys1;
                                 const double *s2_use = prob_ys2;
@@ -1062,6 +1445,15 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
                                                       max_raw_len, K_ages, 1,
                                                       pg_base, s1_use, s2_use,
                                                       &ptr_boot_ayg[out_gi][(size_t)b * n_age_cells]);
+                                if (do_claa && afg_claa_g_count[out_gi] > 0) {
+                                    int stg = afg_claa_g_start[out_gi];
+                                    project_claa_slices_c(&yg_raw_mat[(size_t)lf_gi * n_raw_cells],
+                                                          max_raw_len, K_bins, K_ages, 1, raw_to_bin, 0,
+                                                          pg_base, s1_use, s2_use, NULL, NULL, NULL, NULL,
+                                                          afg_claa_g_count[out_gi],
+                                                          &claa_g_out[stg], &claa_g_sex[stg], &claa_g_age[stg],
+                                                          ptr_boot_claa_g, b, claa_jbin_buf);
+                                }
                             }
                         }
                     } else if (alk_borrow_code == 2) {
@@ -1078,12 +1470,22 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
                             int af_yi = bor_af_yi[bi];
                             int yi_lf = bor_lf_yi[bi];
                             if (yi_lf >= 0 && af_yi >= 0) {
+                                double *out_pi_y = &ptr_boot_ay[af_yi][(size_t)b * n_age_cells];
                                 deconvolve_ialk_c(&y_raw_mat[(size_t)yi_lf * n_raw_cells],
                                                   max_raw_len, K_ages, use_sex,
                                                   G_all, G_s1, G_s2, ialk_max_iter, ialk_tol,
-                                                  &ptr_boot_ay[af_yi][(size_t)b * n_age_cells],
+                                                  out_pi_y,
                                                   act_idx_buf, pos_l_buf, p_pos_buf,
                                                   pi_vec_buf, pi_new_buf, tmp_k_buf);
+                                if (do_claa && afy_claa_s_count[af_yi] > 0) {
+                                    int st = afy_claa_s_start[af_yi];
+                                    project_claa_slices_c(&y_raw_mat[(size_t)yi_lf * n_raw_cells],
+                                                          max_raw_len, K_bins, K_ages, use_sex, raw_to_bin, 1,
+                                                          NULL, NULL, NULL, G_all, G_s1, G_s2, out_pi_y,
+                                                          afy_claa_s_count[af_yi],
+                                                          &claa_s_out[st], &claa_s_sex[st], &claa_s_age[st],
+                                                          ptr_boot_claa_s, b, claa_jbin_buf);
+                                }
                             }
                         }
                         for (int k = 0; k < n_bor_afg; k++) {
@@ -1108,14 +1510,44 @@ SEXP C_run_three_stage_bootstrap(SEXP args) {
                                     Gs2_use = Ggs2;
                                 }
                             }
+                            double *out_pi_g = &ptr_boot_ayg[out_gi][(size_t)b * n_age_cells];
                             deconvolve_ialk_c(&yg_raw_mat[(size_t)lf_gi * n_raw_cells],
                                               max_raw_len, K_ages, use_sex,
                                               Gg_use, Gs1_use, Gs2_use, ialk_max_iter, ialk_tol,
-                                              &ptr_boot_ayg[out_gi][(size_t)b * n_age_cells],
+                                              out_pi_g,
                                               act_idx_buf, pos_l_buf, p_pos_buf,
                                               pi_vec_buf, pi_new_buf, tmp_k_buf);
+                            if (do_claa && afg_claa_g_count[out_gi] > 0) {
+                                int stg = afg_claa_g_start[out_gi];
+                                project_claa_slices_c(&yg_raw_mat[(size_t)lf_gi * n_raw_cells],
+                                                      max_raw_len, K_bins, K_ages, use_sex, raw_to_bin, 1,
+                                                      NULL, NULL, NULL, Gg_use, Gs1_use, Gs2_use, out_pi_g,
+                                                      afg_claa_g_count[out_gi],
+                                                      &claa_g_out[stg], &claa_g_sex[stg], &claa_g_age[stg],
+                                                      ptr_boot_claa_g, b, claa_jbin_buf);
+                            }
                         }
                     }
+                }
+            }
+
+            /* Option A centered Dirichlet-Multinomial draws for single-vessel CAAL cells (`V == 1`) */
+            if (do_caal) {
+                for (int k = 0; k < n_caal_s_v1; k++) {
+                    int out_i = caal_s_v1_out[k];
+                    draw_dm_full_vec_c(caal_s_v1_nsamp[k],
+                                       &caal_s_v1_phat[(size_t)k * K_ages], K_ages,
+                                       caal_s_v1_deff[k],
+                                       &ptr_boot_caal_s[out_i][(size_t)b * K_ages],
+                                       tmp_idx, tmp_q, tmp_q2, tmp_prb, tmp_cnt);
+                }
+                for (int k = 0; k < n_caal_g_v1; k++) {
+                    int out_i = caal_g_v1_out[k];
+                    draw_dm_full_vec_c(caal_g_v1_nsamp[k],
+                                       &caal_g_v1_phat[(size_t)k * K_ages], K_ages,
+                                       caal_g_v1_deff[k],
+                                       &ptr_boot_caal_g[out_i][(size_t)b * K_ages],
+                                       tmp_idx, tmp_q, tmp_q2, tmp_prb, tmp_cnt);
                 }
             }
         }

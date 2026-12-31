@@ -22,6 +22,7 @@ remotes::install_github("afsc-assessments/fmacomp")
 - **Historical & Modern Port Integration (`PORT = TRUE`)**: Harmonizes Foreign (1977–1990), Domestic At-Sea, and Shoreside Port Eras A–D (`<=1998`, `1999–2007`, `2008–2010`, `>=2011`) using collapsed fish tickets, an $O(N \log M)$ `data.table` rolling nearest-date join (`fuzzy_dates_dt()`), and `norpac_views.atl_landing_mgm_id`.
 - **Configurable `min_lengths` & `len_bins`**: Supports user-specified minimum stratum sample sizes and direct Stock Synthesis length-bin vectors (`seq(0.5, 119.5, 1)`, `seq(4, 109, 3)`, or `NULL` for `1:max_len`).
 - **Annual, Kimura–Chikuni IALK, & Pooled ALK Age Compositions (`AGE = TRUE`)**: Projects unbinned **1-cm** catch-weighted length compositions through a hierarchical observer Age-Length Key, with selectable handling (`alk_borrow` & `min_ages`) for unaged or sparse-age years: omit (`"none"`, default), Kimura–Chikuni / Hoenig–Heisey EM deconvolution (`"ialk"`), or multi-year pooled empirical ALK (`"pool"`).
+- **Conditional Age-at-Length (`CAAL`) & Conditional Length-at-Age (`CLAA`) (`conditional`)**: Optionally produces Stock Synthesis empirical `CAAL` ($P(A \mid L_{\text{bin}})$, with 3-stage + Option A single-vessel `BootESS` capped at `NSAMP_BIN`) and/or Bayes catch-weighted `CLAA` ($P(L_{\text{bin}} \mid A)$, correcting length-stratified otolith quota bias with continuous `MEAN_LEN_AT_AGE` and coupled `BootESS`) via `conditional = c("none", "caal", "claa", "both")`.
 - **Compiled C 3-Stage Bootstrap ISS (`boot_ess = TRUE`)**: Flat Compressed Sparse Row (`CSR`) C kernel (`src/bootstrap_kernel.c`) resamples `Vessel -> Haul -> Fish/Otolith` in a single pass and applies Option A centered Dirichlet-Multinomial variance borrowing on single-vessel/single-haul ($V_s = 1 / H_s = 1$) strata to compute McAllister–Ianelli Harmonic Mean (`BootESS`) and Variance-Ratio (`BootESS_VR`) Input Sample Sizes in seconds.
 - **Single-Pull Query Caching (`fma_pull_data()`)**: Pulls era-bounded, pre-aggregated Oracle tables once over VPN so repeated sensitivity runs across `len_bins`, `min_lengths`, `SEX`, or `alk_borrow` run in memory via `FMA_ISS(raw_data = ...)`.
 - **Built-In Assessment QA Diagnostics (`fma_diagnose()`)**: Reports `BootESS` Monte Carlo precision (`BootESS_MC_CV`), bin-level 95% bootstrap envelopes (`CI_LO`, `CI_HI`), realized cluster design effects (`DEFF_REALIZED`, `ESS_PER_HAUL`), age-vs-length bottleneck classification (`AGE_TO_LEN_ESS`), catch-reweighting Total Variation Distance (`TVD_WT`), and `AVEWT` imputation tier shares (`AVEWT_GEAR_PROP`).
@@ -113,10 +114,25 @@ comp_ialk <- FMA_ISS(
   boot_seed   = 2024L
 )
 
-# 3. Inspect annual & gear-level assessment QA diagnostics (`length_qa`, `age_qa`):
-qa <- fma_diagnose(comp_base)
+# 3. Optional: also generate Stock Synthesis CAAL P(A|L) and Catch-Weighted CLAA P(L|A):
+comp_cond <- FMA_ISS(
+  raw_data      = pcod_raw,
+  SEX           = FALSE,
+  min_lengths   = 10L,
+  len_bins      = seq(0.5, 118.5, 2),
+  AGE           = TRUE,
+  conditional   = "both",
+  min_cond_samp = 1L,
+  boot_n        = 500L,
+  boot_seed     = 2024L
+)
+
+# 4. Inspect annual, gear, CAAL, & CLAA assessment QA diagnostics:
+qa <- fma_diagnose(comp_cond)
 print(qa$length_qa)
 print(qa$age_qa)
+print(qa$caal_qa)
+print(qa$claa_qa)
 ```
 
 ## Documentation

@@ -23,6 +23,8 @@ FMA_ISS(
   ialk_smooth_sd = 1.5,
   ialk_max_iter = 200L,
   ialk_tol = 1e-07,
+  conditional = c("none", "caal", "claa", "both"),
+  min_cond_samp = 1L,
   boot_ess = TRUE,
   boot_n = 500L,
   boot_seed = NULL,
@@ -103,6 +105,23 @@ for \code{alk_borrow = "ialk"} (default \code{1.5}).}
 \item{ialk_tol}{Numeric EM convergence tolerance on \code{max(abs(pi_new - pi))}
 for \code{alk_borrow = "ialk"} (default \code{1e-7}).}
 
+\item{conditional}{Character option requesting conditional composition tables
+and 3-stage bootstrap \code{BootESS} (default \code{"none"}):
+\itemize{
+\item \code{"none"}: Only marginal length (and marginal age when \code{AGE = TRUE}) tables.
+\item \code{"caal"}: Empirical Conditional Age-at-Length \eqn{\hat{P}(A \mid L_{\text{bin}})}
+(\code{caal_single}, \code{caal_by_gear}) for Stock Synthesis (\code{Lbin_lo = Lbin_hi = LENGTH})
+with 3-stage + Option A single-vessel \code{BootESS} capped at \code{NSAMP_BIN}.
+\item \code{"claa"}: Catch-weighted Conditional Length-at-Age \eqn{\hat{P}(L_{\text{bin}} \mid A)}
+(\code{claa_single}, \code{claa_by_gear}) via Bayes' inversion of the joint 1-cm
+catch-at-(length, age) surface, with \code{MEAN_LEN_AT_AGE}, \code{SD_LEN_AT_AGE},
+and coupled two-stage \code{BootESS}.
+\item \code{"both"}: Returns both \code{caal_*} and \code{claa_*} tables.
+}}
+
+\item{min_cond_samp}{Integer minimum aged specimens required to emit a CAAL
+length-bin slice or CLAA age-class slice (default \code{1L}).}
+
 \item{boot_ess}{Logical; if \code{TRUE}, runs the 3-stage hierarchical bootstrap
 (\code{Vessel -> Haul -> Fish/Otolith}) with Option A Dirichlet-Multinomial
 variance borrowing on single-vessel/single-haul strata.}
@@ -127,10 +146,13 @@ if zero multi-vessel strata exist across the dataset (default \code{3.0}).}
 memory immediately.}
 }
 \value{
-When \code{AGE = FALSE}, a 2-element \code{list(LF_single, LF_by_gear)} with
-\code{catch_coverage} and \code{borrowed_deff} attached as attributes. When \code{AGE = TRUE},
+When \code{AGE = FALSE} and \code{conditional = "none"}, a 2-element
+\code{list(LF_single, LF_by_gear)} with \code{catch_coverage} and \code{borrowed_deff}
+attached as attributes. When \code{AGE = TRUE} (or \code{conditional != "none"}),
 a named list containing \code{length_single}, \code{length_by_gear}, \code{age_single},
-\code{age_by_gear}, \code{catch_coverage}, and \code{borrowed_deff}.
+\code{age_by_gear}, \code{catch_coverage}, \code{borrowed_deff}, plus
+\code{caal_single} / \code{caal_by_gear} (when \code{conditional} is \code{"caal"} or \code{"both"})
+and \code{claa_single} / \code{claa_by_gear} (when \code{conditional} is \code{"claa"} or \code{"both"}).
 }
 \description{
 Queries AFSC (\code{NORPAC} / \code{OBSINT}) and AKFIN (\code{COUNCIL}) Oracle databases to

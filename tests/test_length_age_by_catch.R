@@ -590,5 +590,110 @@ stopifnot(
 )
 cat("[PASS] Diagnostics 1-6 (BootESS_MC_CV, 95% CI envelopes, AVEWT tiers, TVD_WT, fma_diagnose) verified.\n")
 
+## -----------------------------------------------------------------------------
+## Test 8: Conditional Age-at-Length (`CAAL`) & Conditional Length-at-Age (`CLAA`)
+##         + C vs. Pure-R CSR Exact Parity + `fma_diagnose()` Extensions
+## -----------------------------------------------------------------------------
+bins_cond <- seq(20.5, 95.5, 2)
+res_cond_both <- compute_catch_compositions(
+  all_length_dt = ialk_obs, catch_dt = ialk_catch, avwt_tables = ialk_avwt,
+  species = 202, SEX = FALSE, min_lengths = 10L, len_bins = bins_cond,
+  AGE = TRUE, age_dt = ialk_ages, min_age = 1L, max_age = 12L,
+  alk_borrow = "ialk", conditional = "both", min_cond_samp = 1L,
+  boot_ess = TRUE, boot_n = 120L, boot_seed = 31415L
+)
+
+# 8a. CAAL invariants: rows sum to 1 per (YEAR, LENGTH), only aged years (2021-2022), 0 < BootESS <= NSAMP_BIN
+caal_s <- res_cond_both$caal_single
+stopifnot(
+  !is.null(caal_s) && nrow(caal_s) > 0L,
+  identical(sort(unique(caal_s$YEAR)), c(2021L, 2022L)),
+  all(is.finite(caal_s$BootESS) & caal_s$BootESS > 0 & caal_s$BootESS <= caal_s$NSAMP_BIN + 1e-10),
+  all(caal_s$BOOT_POS_PROP > 0 & caal_s$BOOT_POS_PROP <= 1.0),
+  all(caal_s$CI_LO <= caal_s$BOOT_MEAN + 1e-12 & caal_s$BOOT_MEAN <= caal_s$CI_HI + 1e-12)
+)
+assert_near(
+  caal_s[, sum(FREQ), by = .(YEAR, LENGTH)]$V1,
+  rep(1.0, nrow(unique(caal_s[, .(YEAR, LENGTH)]))),
+  tol = 1e-12, label = "CAAL FREQ sums to 1 within each (YEAR, LENGTH)"
+)
+
+# 8b. CLAA invariants: rows sum to 1 per (YEAR, AGE) across all 3 years (including unaged 2023 IALK!)
+claa_s <- res_cond_both$claa_single
+stopifnot(
+  !is.null(claa_s) && nrow(claa_s) > 0L,
+  identical(sort(unique(claa_s$YEAR)), c(2021L, 2022L, 2023L)),
+  unique(claa_s[YEAR == 2023L, ALK_METHOD]) == "ialk",
+  all(is.finite(claa_s$BootESS) & claa_s$BootESS > 0),
+  all(is.finite(claa_s$MEAN_LEN_AT_AGE) & claa_s$MEAN_LEN_AT_AGE > 20)
+)
+assert_near(
+  claa_s[, sum(FREQ), by = .(YEAR, AGE)]$V1,
+  rep(1.0, nrow(unique(claa_s[, .(YEAR, AGE)]))),
+  tol = 1e-12, label = "CLAA FREQ sums to 1 within each (YEAR, AGE)"
+)
+# Verify Bayes marginal identities:
+# (1) CATCH_AGE_PROP equals marginal age_single$FREQ across all years:
+assert_near(
+  unique(claa_s[, .(YEAR, AGE, CATCH_AGE_PROP)])$CATCH_AGE_PROP,
+  res_cond_both$age_single[ paste(YEAR, AGE) %in% unique(paste(claa_s$YEAR, claa_s$AGE)) ]$FREQ,
+  tol = 1e-10, label = "CLAA CATCH_AGE_PROP == marginal age_single$FREQ"
+)
+# (2) In 2023 IALK (where every 1-cm catch length has positive support), sum_a pi_a * P(L_k | A_a) == length_single$FREQ!
+recon_lf23 <- claa_s[YEAR == 2023L, .(FREQ_RECON = sum(CATCH_AGE_PROP * FREQ)), by = .(LENGTH)]
+data.table::setorder(recon_lf23, LENGTH)
+assert_near(
+  recon_lf23$FREQ_RECON,
+  res_cond_both$length_single[YEAR == 2023L]$FREQ,
+  tol = 1e-6, label = "Bayes CLAA 2023 marginal length reconstruction == length_single"
+)
+# Verify mean length-at-age increases monotonically across synthetic cohorts (Age 3 < Age 6 < Age 10)
+mu21 <- unique(claa_s[YEAR == 2021L & AGE %in% c(3L, 6L, 10L), .(AGE, MEAN_LEN_AT_AGE)])
+data.table::setorder(mu21, AGE)
+stopifnot(all(diff(mu21$MEAN_LEN_AT_AGE) > 10))
+
+# 8c. Exact C vs. Pure-R CSR parity (< 1e-10) on CAAL & CLAA across modes & sexes
+if (has_c_bootstrap_kernel()) {
+  for (mode_c in c("none", "pool", "ialk")) {
+    for (sex_c in c(FALSE, TRUE)) {
+      options(fmacomp.use_c = TRUE)
+      cc_out <- compute_catch_compositions(
+        all_length_dt = ialk_obs, catch_dt = ialk_catch, avwt_tables = ialk_avwt,
+        species = 202, SEX = sex_c, min_lengths = 10L, len_bins = seq(20.5, 95.5, 5),
+        AGE = FALSE, age_dt = ialk_ages, min_age = 1L, max_age = 12L,
+        alk_borrow = mode_c, conditional = "both", min_cond_samp = 1L,
+        boot_ess = TRUE, boot_n = 60L, boot_seed = 9090L
+      )
+      options(fmacomp.use_c = FALSE)
+      cr_out <- compute_catch_compositions(
+        all_length_dt = ialk_obs, catch_dt = ialk_catch, avwt_tables = ialk_avwt,
+        species = 202, SEX = sex_c, min_lengths = 10L, len_bins = seq(20.5, 95.5, 5),
+        AGE = FALSE, age_dt = ialk_ages, min_age = 1L, max_age = 12L,
+        alk_borrow = mode_c, conditional = "both", min_cond_samp = 1L,
+        boot_ess = TRUE, boot_n = 60L, boot_seed = 9090L
+      )
+      options(fmacomp.use_c = TRUE)
+      assert_near(cc_out$caal_single$BootESS, cr_out$caal_single$BootESS, tol = 1e-10,
+                  label = paste("C == R CAAL BootESS", mode_c, sex_c))
+      assert_near(cc_out$caal_by_gear$BootESS, cr_out$caal_by_gear$BootESS, tol = 1e-10,
+                  label = paste("C == R CAAL Gear BootESS", mode_c, sex_c))
+      assert_near(cc_out$claa_single$BootESS, cr_out$claa_single$BootESS, tol = 1e-10,
+                  label = paste("C == R CLAA BootESS", mode_c, sex_c))
+      assert_near(cc_out$claa_by_gear$BootESS, cr_out$claa_by_gear$BootESS, tol = 1e-10,
+                  label = paste("C == R CLAA Gear BootESS", mode_c, sex_c))
+    }
+  }
+}
+
+# 8d. Verify fma_diagnose() populates `$caal_qa` and `$claa_qa`
+diag_cond <- fma_diagnose(res_cond_both)
+stopifnot(
+  !is.null(diag_cond$caal_qa) && nrow(diag_cond$caal_qa) == 2L,
+  !is.null(diag_cond$claa_qa) && nrow(diag_cond$claa_qa) == 3L,
+  all(diag_cond$caal_qa$DEFF_CAAL >= 1.0 - 1e-8),
+  grepl("BORROWED_ALK\\(ialk\\)", diag_cond$claa_qa[YEAR == 2023L, QA_FLAG])
+)
+cat("[PASS] Conditional Age-at-Length (CAAL) & Conditional Length-at-Age (CLAA) + C/R parity verified.\n")
+
 stopifnot(is.function(FMA_ISS), is.function(fma_pull_data), is.function(fma_diagnose))
 cat("[PASS] All catch-weighted length & age composition mathematical tests passed.\n")

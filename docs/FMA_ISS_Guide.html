@@ -11,7 +11,7 @@
 
 <meta name="author" content="AFSC Stock Assessment &amp; FMA Observer Data Pipeline" />
 
-<meta name="date" content="2026-12-30" />
+<meta name="date" content="2026-12-31" />
 
 <title>Technical Documentation: FMA_ISS</title>
 
@@ -1679,7 +1679,7 @@ Compositions and 3-Stage Bootstrap Input Sample Sizes for Stock
 Assessment</h3>
 <h4 class="author">AFSC Stock Assessment &amp; FMA Observer Data
 Pipeline</h4>
-<h4 class="date">December 30, 2026</h4>
+<h4 class="date">December 31, 2026</h4>
 
 </div>
 
@@ -2612,12 +2612,120 @@ exact sex ratio is preserved.</p></li>
 <hr />
 </div>
 </div>
-<div id="stage-hierarchical-bootstrap-option-a-variance-borrowing-boot_ess-true" class="section level2" number="3.5">
-<h2><span class="header-section-number">3.5</span> 3-Stage Hierarchical
+<div id="conditional-age-at-length-caal-conditional-length-at-age-claa-conditional" class="section level2" number="3.5">
+<h2><span class="header-section-number">3.5</span> Conditional
+Age-at-Length (<code>CAAL</code>) &amp; Conditional Length-at-Age
+(<code>CLAA</code>) (<code>conditional</code>)</h2>
+<p>Setting <code>conditional = &quot;caal&quot;</code>, <code>&quot;claa&quot;</code>, or
+<code>&quot;both&quot;</code> (with sample-size floor <code>min_cond_samp</code>,
+default <code>1L</code>) computes conditional distributions and
+slice-specific 3-stage bootstrap Input Sample Sizes
+(<code>BootESS</code>) in the same single-pass C kernel
+(<code>src/bootstrap_kernel.c</code>) with zero additional SQL
+queries.</p>
+<div id="stock-synthesis-conditional-age-at-length-caal-hatpa-a-mid-l-in-b_k" class="section level3" number="3.5.1">
+<h3><span class="header-section-number">3.5.1</span> 1. Stock Synthesis
+Conditional Age-at-Length (<code>CAAL</code>:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mover><mi>P</mi><mo accent="true">̂</mo></mover><mrow><mo stretchy="true" form="prefix">(</mo><mi>A</mi><mo>=</mo><mi>a</mi><mo>∣</mo><mi>L</mi><mo>∈</mo><msub><mi>B</mi><mi>k</mi></msub><mo stretchy="true" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">\hat{P}(A = a \mid L \in B_k)</annotation></semantics></math>)</h3>
+<p>For integrated Stock Synthesis models estimating growth internally
+(<code>Lbin_lo = Lbin_hi = b_k</code>),
+<code>compute_caal_compositions()</code> maps aged specimens
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>i</mi><annotation encoding="application/x-tex">i</annotation></semantics></math>
+onto target length bins
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>b</mi><mrow><mo stretchy="true" form="prefix">(</mo><msub><mi>l</mi><mi>i</mi></msub><mo stretchy="true" form="postfix">)</mo></mrow><mo>=</mo><msub><mi>b</mi><mi>k</mi></msub><mo>∈</mo><mi>ℬ</mi></mrow><annotation encoding="application/x-tex">b(l_i) = b_k \in \mathcal{B}</annotation></semantics></math>.
+Within each observed slice
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>𝒞</mi><mo>=</mo><mrow><mo stretchy="true" form="prefix">(</mo><mi>y</mi><mo>,</mo><mrow><mo stretchy="true" form="prefix">[</mo><mi>g</mi><mo>,</mo><mo stretchy="true" form="postfix">]</mo></mrow><mrow><mo stretchy="true" form="prefix">[</mo><mi>x</mi><mo>,</mo><mo stretchy="true" form="postfix">]</mo></mrow><msub><mi>b</mi><mi>k</mi></msub><mo stretchy="true" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">\mathcal{C} = (y, [g,] [x,] b_k)</annotation></semantics></math>
+satisfying
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>n</mi><mi>𝒞</mi></msub><mo>=</mo><mtext mathvariant="normal">NSAMP_BIN</mtext><mo>≥</mo><mtext mathvariant="normal">min_cond_samp</mtext></mrow><annotation encoding="application/x-tex">n_{\mathcal{C}} = \text{NSAMP\_BIN} \ge \text{min\_cond\_samp}</annotation></semantics></math>,
+the empirical conditional age distribution is:</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mover><mi>P</mi><mo accent="true">̂</mo></mover><mi>𝒞</mi></msub><mrow><mo stretchy="true" form="prefix">(</mo><mi>A</mi><mo>=</mo><mi>a</mi><mo>∣</mo><mi>L</mi><mo>∈</mo><msub><mi>b</mi><mi>k</mi></msub><mo stretchy="true" form="postfix">)</mo></mrow><mo>=</mo><mfrac><msub><mi>n</mi><mrow><mi>𝒞</mi><mo>,</mo><mi>a</mi></mrow></msub><msub><mi>n</mi><mi>𝒞</mi></msub></mfrac><mo>,</mo><mspace width="2.0em"></mspace><munderover><mo>∑</mo><mrow><mi>a</mi><mo>=</mo><mtext mathvariant="normal">min_age</mtext></mrow><mtext mathvariant="normal">max_age</mtext></munderover><msub><mover><mi>P</mi><mo accent="true">̂</mo></mover><mi>𝒞</mi></msub><mrow><mo stretchy="true" form="prefix">(</mo><mi>A</mi><mo>=</mo><mi>a</mi><mo>∣</mo><mi>L</mi><mo>∈</mo><msub><mi>b</mi><mi>k</mi></msub><mo stretchy="true" form="postfix">)</mo></mrow><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">\hat{P}_{\mathcal{C}}(A = a \mid L \in b_k) = \frac{n_{\mathcal{C}, a}}{n_{\mathcal{C}}}, \qquad \sum_{a = \text{min\_age}}^{\text{max\_age}} \hat{P}_{\mathcal{C}}(A = a \mid L \in b_k) = 1</annotation></semantics></math></p>
+<p>To prevent over-weighting length bins where multiple otoliths were
+collected from the same vessel/haul:</p>
+<ul>
+<li><strong>Multi-Vessel Slices
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>V</mi><mi>𝒞</mi></msub><mo>≥</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">V_{\mathcal{C}} \ge 2</annotation></semantics></math>)</strong>:
+Replicate age proportions
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msubsup><mover><mi>P</mi><mo accent="true">̂</mo></mover><mi>𝒞</mi><mrow><mo stretchy="true" form="prefix">(</mo><mi>b</mi><mo stretchy="true" form="postfix">)</mo></mrow></msubsup><mrow><mo stretchy="true" form="prefix">(</mo><mi>A</mi><mo>∣</mo><msub><mi>b</mi><mi>k</mi></msub><mo stretchy="true" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">\hat{P}_{\mathcal{C}}^{(b)}(A \mid b_k)</annotation></semantics></math>
+are accumulated directly from the 3-stage
+(<code>Vessel -&gt; Haul -&gt; Otolith</code>) resampled specimen counts
+in replicate
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>b</mi><annotation encoding="application/x-tex">b</annotation></semantics></math>,
+conditional on
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msubsup><mi>n</mi><mi>𝒞</mi><mrow><mo stretchy="true" form="prefix">(</mo><mi>b</mi><mo stretchy="true" form="postfix">)</mo></mrow></msubsup><mo>&gt;</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">n_{\mathcal{C}}^{(b)} &gt; 0</annotation></semantics></math>
+(<code>BOOT_POS_PROP</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>=</mo><msub><mi>B</mi><mtext mathvariant="normal">pos</mtext></msub><mi>/</mi><mi>B</mi></mrow><annotation encoding="application/x-tex">= B_{\text{pos}} / B</annotation></semantics></math>).</li>
+<li><strong>Single-Vessel Slices
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>V</mi><mi>𝒞</mi></msub><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">V_{\mathcal{C}} = 1</annotation></semantics></math>)</strong>:
+Borrows a hierarchical ultimate-cluster age-at-length design effect
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mover><mi>d</mi><mo accent="true">̂</mo></mover><mtext mathvariant="normal">caal</mtext></msub><mrow><mo stretchy="true" form="prefix">(</mo><mi>𝒞</mi><mo stretchy="true" form="postfix">)</mo></mrow><mo>=</mo><mo>max</mo><mrow><mo stretchy="true" form="prefix">(</mo><mn>1</mn><mo>,</mo><mspace width="0.278em"></mspace><msub><mi>V</mi><mtext mathvariant="normal">between</mtext></msub><mi>/</mi><msub><mi>V</mi><mtext mathvariant="normal">SRS</mtext></msub><mo stretchy="true" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">\hat{d}_{\text{caal}}(\mathcal{C}) = \max(1,\; V_{\text{between}} / V_{\text{SRS}})</annotation></semantics></math>
+across <code>(YEAR, GEAR, L_COARSE)</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\rightarrow</annotation></semantics></math>
+<code>(YEAR, L_COARSE)</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\rightarrow</annotation></semantics></math>
+<code>(GEAR, L_COARSE)</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\rightarrow</annotation></semantics></math>
+<code>(YEAR)</code>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mo>→</mo><annotation encoding="application/x-tex">\rightarrow</annotation></semantics></math>
+<code>global</code> (<code>DEFF_CAAL_BORROW</code>) and draws from the
+centered Option A Dirichlet-Multinomial.</li>
+<li><strong>Small-Sample Plugin <code>BootESS</code> &amp; Degenerate
+Juvenile Bins</strong>: Because <code>NSAMP_BIN</code> in tail length
+bins is often small
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>n</mi><mi>𝒞</mi></msub><mo>=</mo><mn>1</mn><mtext mathvariant="normal">–</mtext><mn>5</mn></mrow><annotation encoding="application/x-tex">n_{\mathcal{C}} = 1\text{--}5</annotation></semantics></math>,
+where individual replicates can hit simplex vertices
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo stretchy="true" form="prefix">(</mo><mn>1</mn><mo>,</mo><mn>0</mn><mo>,</mo><mi>…</mi><mo>,</mo><mn>0</mn><mo stretchy="true" form="postfix">)</mo></mrow><annotation encoding="application/x-tex">(1, 0, \dots, 0)</annotation></semantics></math>),
+<code>calc_cond_iss_from_replicates()</code> evaluates the Hulson et
+al. (2012, Eq. 4) / Stewart &amp; Hamel (2014) plugin dispersion ratio
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>z</mi><mi>b</mi></msub><mo>=</mo><msub><mo>∑</mo><mi>a</mi></msub><msup><mrow><mo stretchy="true" form="prefix">(</mo><msubsup><mover><mi>P</mi><mo accent="true">̂</mo></mover><mrow><mi>𝒞</mi><mo>,</mo><mi>a</mi></mrow><mrow><mo stretchy="true" form="prefix">(</mo><mi>b</mi><mo stretchy="true" form="postfix">)</mo></mrow></msubsup><mo>−</mo><msub><mover><mi>P</mi><mo accent="true">̂</mo></mover><mrow><mi>𝒞</mi><mo>,</mo><mi>a</mi></mrow></msub><mo stretchy="true" form="postfix">)</mo></mrow><mn>2</mn></msup><mi>/</mi><msub><mo>∑</mo><mi>a</mi></msub><msub><mover><mi>P</mi><mo accent="true">̂</mo></mover><mrow><mi>𝒞</mi><mo>,</mo><mi>a</mi></mrow></msub><mrow><mo stretchy="true" form="prefix">(</mo><mn>1</mn><mo>−</mo><msub><mover><mi>P</mi><mo accent="true">̂</mo></mover><mrow><mi>𝒞</mi><mo>,</mo><mi>a</mi></mrow></msub><mo stretchy="true" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">z_b = \sum_a (\hat{P}_{\mathcal{C},a}^{(b)} - \hat{P}_{\mathcal{C},a})^2 / \sum_a \hat{P}_{\mathcal{C},a}(1 - \hat{P}_{\mathcal{C},a})</annotation></semantics></math>,
+caps <code>BootESS</code> at <code>NSAMP_BIN</code>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>≤</mo><msub><mi>n</mi><mi>𝒞</mi></msub></mrow><annotation encoding="application/x-tex">\le n_{\mathcal{C}}</annotation></semantics></math>),
+and assigns
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>min</mo><mrow><mo stretchy="true" form="prefix">(</mo><msub><mi>n</mi><mi>𝒞</mi></msub><mo>,</mo><mo>max</mo><mrow><mo stretchy="true" form="prefix">(</mo><mn>1</mn><mo>,</mo><msub><mi>n</mi><mi>𝒞</mi></msub><mi>/</mi><msub><mover><mi>d</mi><mo accent="true">̂</mo></mover><mtext mathvariant="normal">caal</mtext></msub><mo stretchy="true" form="postfix">)</mo></mrow><mo stretchy="true" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">\min(n_{\mathcal{C}}, \max(1, n_{\mathcal{C}} / \hat{d}_{\text{caal}}))</annotation></semantics></math>
+to deterministic single-age juvenile bins
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mo>∑</mo><mi>a</mi></msub><msub><mover><mi>P</mi><mo accent="true">̂</mo></mover><mi>a</mi></msub><mrow><mo stretchy="true" form="prefix">(</mo><mn>1</mn><mo>−</mo><msub><mover><mi>P</mi><mo accent="true">̂</mo></mover><mi>a</mi></msub><mo stretchy="true" form="postfix">)</mo></mrow><mo>=</mo><mn>0</mn></mrow><annotation encoding="application/x-tex">\sum_a \hat{P}_a(1 - \hat{P}_a) = 0</annotation></semantics></math>).</li>
+</ul>
+</div>
+<div id="catch-weighted-conditional-length-at-age-claa-hatpl-in-b_k-mid-a-a" class="section level3" number="3.5.2">
+<h3><span class="header-section-number">3.5.2</span> 2. Catch-Weighted
+Conditional Length-at-Age (<code>CLAA</code>:
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mover><mi>P</mi><mo accent="true">̂</mo></mover><mrow><mo stretchy="true" form="prefix">(</mo><mi>L</mi><mo>∈</mo><msub><mi>B</mi><mi>k</mi></msub><mo>∣</mo><mi>A</mi><mo>=</mo><mi>a</mi><mo stretchy="true" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">\hat{P}(L \in B_k \mid A = a)</annotation></semantics></math>)</h3>
+<p>Because observer otoliths are frequently subsampled via
+length-stratified quotas, raw otolith lengths within age
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>a</mi><annotation encoding="application/x-tex">a</annotation></semantics></math>
+are biased. Instead, <code>project_alk_age_compositions()</code> forms
+the <strong>unbiased 1-cm joint catch-at-(length, age) surface</strong>
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mover><mi>J</mi><mo accent="true">̂</mo></mover><mi>y</mi></msub><mrow><mo stretchy="true" form="prefix">(</mo><mi>l</mi><mo>,</mo><mi>a</mi><mo stretchy="true" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">\hat{J}_{y}(l, a)</annotation></semantics></math>
+and inverts via Bayes’ rule:</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mover><mi>J</mi><mo accent="true">̂</mo></mover><mi>y</mi></msub><mrow><mo stretchy="true" form="prefix">(</mo><mi>l</mi><mo>,</mo><mi>a</mi><mo stretchy="true" form="postfix">)</mo></mrow><mo>=</mo><mrow><mo stretchy="true" form="prefix">{</mo><mtable><mtr><mtd columnalign="left" style="text-align: left"><msubsup><mover><mi>p</mi><mo accent="true">̂</mo></mover><mrow><mi>y</mi><mo>,</mo><mi>l</mi></mrow><mrow><mo stretchy="true" form="prefix">(</mo><mn>1</mn><mtext mathvariant="normal">cm</mtext><mo stretchy="true" form="postfix">)</mo></mrow></msubsup><mspace width="0.167em"></mspace><msub><mover><mi>P</mi><mo accent="true">̂</mo></mover><mi>y</mi></msub><mrow><mo stretchy="true" form="prefix">(</mo><mi>A</mi><mo>=</mo><mi>a</mi><mo>∣</mo><mi>l</mi><mo stretchy="true" form="postfix">)</mo></mrow><mo>,</mo></mtd><mtd columnalign="left" style="text-align: left"><mtext mathvariant="normal">ALK_METHOD</mtext><mo>∈</mo><mo stretchy="false" form="prefix">{</mo><mtext mathvariant="normal">&quot;annual&quot;</mtext><mo>,</mo><mtext mathvariant="normal">&quot;pool&quot;</mtext><mo stretchy="false" form="postfix">}</mo></mtd></mtr><mtr><mtd columnalign="left" style="text-align: left"><msubsup><mover><mi>p</mi><mo accent="true">̂</mo></mover><mrow><mi>y</mi><mo>,</mo><mi>l</mi></mrow><mrow><mo stretchy="true" form="prefix">(</mo><mn>1</mn><mtext mathvariant="normal">cm</mtext><mo stretchy="true" form="postfix">)</mo></mrow></msubsup><mspace width="0.167em"></mspace><mfrac displaystyle="true"><mrow><msub><mover><mi>G</mi><mo accent="true">̂</mo></mover><mrow><mi>l</mi><mo>∣</mo><mi>a</mi></mrow></msub><mspace width="0.167em"></mspace><msub><mover><mi>π</mi><mo accent="true">̂</mo></mover><mrow><mi>y</mi><mo>,</mo><mi>a</mi></mrow></msub></mrow><mrow><munder><mo>∑</mo><mrow><mi>a</mi><mi>′</mi></mrow></munder><msub><mover><mi>G</mi><mo accent="true">̂</mo></mover><mrow><mi>l</mi><mo>∣</mo><mi>a</mi><mi>′</mi></mrow></msub><mspace width="0.167em"></mspace><msub><mover><mi>π</mi><mo accent="true">̂</mo></mover><mrow><mi>y</mi><mo>,</mo><mi>a</mi><mi>′</mi></mrow></msub></mrow></mfrac><mo>,</mo></mtd><mtd columnalign="left" style="text-align: left"><mtext mathvariant="normal">ALK_METHOD</mtext><mo>=</mo><mtext mathvariant="normal">&quot;ialk&quot;</mtext></mtd></mtr></mtable></mrow></mrow><annotation encoding="application/x-tex">\hat{J}_{y}(l, a) = \begin{cases} \hat{p}_{y,l}^{(1\text{cm})}\, \hat{P}_y(A = a \mid l), &amp; \text{ALK\_METHOD} \in \{\text{&quot;annual&quot;}, \text{&quot;pool&quot;}\} \\[6pt] \hat{p}_{y,l}^{(1\text{cm})}\, \dfrac{\hat{G}_{l \mid a}\,\hat{\pi}_{y,a}}{\sum_{a&#39;} \hat{G}_{l \mid a&#39;}\,\hat{\pi}_{y,a&#39;}}, &amp; \text{ALK\_METHOD} = \text{&quot;ialk&quot;} \end{cases}</annotation></semantics></math></p>
+<p>Summing
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mover><mi>J</mi><mo accent="true">̂</mo></mover><mi>y</mi></msub><mrow><mo stretchy="true" form="prefix">(</mo><mi>l</mi><mo>,</mo><mi>a</mi><mo stretchy="true" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">\hat{J}_y(l, a)</annotation></semantics></math>
+into target bins
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>b</mi><mrow><mo stretchy="true" form="prefix">(</mo><mi>l</mi><mo stretchy="true" form="postfix">)</mo></mrow><mo>=</mo><msub><mi>b</mi><mi>k</mi></msub><mo>∈</mo><mi>ℬ</mi></mrow><annotation encoding="application/x-tex">b(l) = b_k \in \mathcal{B}</annotation></semantics></math>
+and normalizing within each active age class
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>a</mi><annotation encoding="application/x-tex">a</annotation></semantics></math>
+yields the catch-representative length distribution at age, continuous
+1-cm mean length
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mover><mi>L</mi><mo accent="true">‾</mo></mover><mrow><mi>y</mi><mo>,</mo><mi>a</mi></mrow></msub><annotation encoding="application/x-tex">\bar{L}_{y,a}</annotation></semantics></math>,
+and SD
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msub><mi>s</mi><mrow><mi>L</mi><mo>∣</mo><mi>a</mi></mrow></msub><annotation encoding="application/x-tex">s_{L \mid a}</annotation></semantics></math>:</p>
+<p><math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mover><mi>P</mi><mo accent="true">̂</mo></mover><mi>y</mi></msub><mrow><mo stretchy="true" form="prefix">(</mo><mi>L</mi><mo>∈</mo><msub><mi>b</mi><mi>k</mi></msub><mo>∣</mo><mi>A</mi><mo>=</mo><mi>a</mi><mo stretchy="true" form="postfix">)</mo></mrow><mo>=</mo><mfrac><mrow><munder><mo>∑</mo><mrow><mi>l</mi><mo>:</mo><mi>b</mi><mrow><mo stretchy="true" form="prefix">(</mo><mi>l</mi><mo stretchy="true" form="postfix">)</mo></mrow><mo>=</mo><msub><mi>b</mi><mi>k</mi></msub></mrow></munder><msub><mover><mi>J</mi><mo accent="true">̂</mo></mover><mi>y</mi></msub><mrow><mo stretchy="true" form="prefix">(</mo><mi>l</mi><mo>,</mo><mi>a</mi><mo stretchy="true" form="postfix">)</mo></mrow></mrow><mrow><munderover><mo>∑</mo><mrow><mi>l</mi><mo>=</mo><mn>1</mn></mrow><msub><mi>L</mi><mo>max</mo></msub></munderover><msub><mover><mi>J</mi><mo accent="true">̂</mo></mover><mi>y</mi></msub><mrow><mo stretchy="true" form="prefix">(</mo><mi>l</mi><mo>,</mo><mi>a</mi><mo stretchy="true" form="postfix">)</mo></mrow></mrow></mfrac><mo>,</mo><mspace width="2.0em"></mspace><msub><mover><mi>L</mi><mo accent="true">‾</mo></mover><mrow><mi>y</mi><mo>,</mo><mi>a</mi></mrow></msub><mo>=</mo><mfrac><mrow><munderover><mo>∑</mo><mrow><mi>l</mi><mo>=</mo><mn>1</mn></mrow><msub><mi>L</mi><mo>max</mo></msub></munderover><mi>l</mi><mspace width="0.167em"></mspace><msub><mover><mi>J</mi><mo accent="true">̂</mo></mover><mi>y</mi></msub><mrow><mo stretchy="true" form="prefix">(</mo><mi>l</mi><mo>,</mo><mi>a</mi><mo stretchy="true" form="postfix">)</mo></mrow></mrow><mrow><munderover><mo>∑</mo><mrow><mi>l</mi><mo>=</mo><mn>1</mn></mrow><msub><mi>L</mi><mo>max</mo></msub></munderover><msub><mover><mi>J</mi><mo accent="true">̂</mo></mover><mi>y</mi></msub><mrow><mo stretchy="true" form="prefix">(</mo><mi>l</mi><mo>,</mo><mi>a</mi><mo stretchy="true" form="postfix">)</mo></mrow></mrow></mfrac></mrow><annotation encoding="application/x-tex">\hat{P}_y(L \in b_k \mid A = a) = \frac{\sum_{l : b(l) = b_k} \hat{J}_y(l, a)}{\sum_{l=1}^{L_{\max}} \hat{J}_y(l, a)}, \qquad \bar{L}_{y,a} = \frac{\sum_{l=1}^{L_{\max}} l\,\hat{J}_y(l, a)}{\sum_{l=1}^{L_{\max}} \hat{J}_y(l, a)}</annotation></semantics></math></p>
+<p>Every bootstrap replicate
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mi>b</mi><annotation encoding="application/x-tex">b</annotation></semantics></math>
+recomputes
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msubsup><mover><mi>J</mi><mo accent="true">̂</mo></mover><mi>y</mi><mrow><mo stretchy="true" form="prefix">(</mo><mi>b</mi><mo stretchy="true" form="postfix">)</mo></mrow></msubsup><mrow><mo stretchy="true" form="prefix">(</mo><mi>l</mi><mo>,</mo><mi>a</mi><mo stretchy="true" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">\hat{J}_y^{(b)}(l, a)</annotation></semantics></math>
+from the coupled Stage-1 catch-length draw
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msubsup><mover><mi>𝐩</mi><mo accent="true">̂</mo></mover><mi>y</mi><mrow><mo stretchy="true" form="prefix">(</mo><mi>b</mi><mo stretchy="true" form="postfix">)</mo></mrow></msubsup><annotation encoding="application/x-tex">\hat{\mathbf{p}}_{y}^{(b)}</annotation></semantics></math>
+and Stage-2 ALK/IALK draw, propagating both fleet school clustering and
+age-reading uncertainty into each age class’s <code>BootESS</code>.</p>
+<hr />
+</div>
+</div>
+<div id="stage-hierarchical-bootstrap-option-a-variance-borrowing-boot_ess-true" class="section level2" number="3.6">
+<h2><span class="header-section-number">3.6</span> 3-Stage Hierarchical
 Bootstrap &amp; Option A Variance Borrowing
 (<code>boot_ess = TRUE</code>)</h2>
-<div id="multi-vessel-strata-v_s-ge-2-3-stage-non-parametric-resampling" class="section level3" number="3.5.1">
-<h3><span class="header-section-number">3.5.1</span> Multi-Vessel Strata
+<div id="multi-vessel-strata-v_s-ge-2-3-stage-non-parametric-resampling" class="section level3" number="3.6.1">
+<h3><span class="header-section-number">3.6.1</span> Multi-Vessel Strata
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>V</mi><mi>s</mi></msub><mo>≥</mo><mn>2</mn></mrow><annotation encoding="application/x-tex">V_s \ge 2</annotation></semantics></math>):
 3-Stage Non-Parametric Resampling</h3>
 <p>For each bootstrap replicate
@@ -2665,8 +2773,8 @@ Propagation</strong>:
 <math display="block" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msubsup><mover><mi>𝐪</mi><mo accent="true">̂</mo></mover><mi>s</mi><mrow><mo stretchy="true" form="prefix">(</mo><mi>b</mi><mo stretchy="true" form="postfix">)</mo></mrow></msubsup><mo>=</mo><mfrac><mrow><munder><mo>∑</mo><mrow><mi>h</mi><mo>∈</mo><mi>s</mi></mrow></munder><msubsup><mi>m</mi><mi>h</mi><mrow><mo stretchy="true" form="prefix">(</mo><mi>b</mi><mo stretchy="true" form="postfix">)</mo></mrow></msubsup><msub><mi>N</mi><mi>h</mi></msub><mspace width="0.167em"></mspace><msubsup><mover><mi>𝐪</mi><mo accent="true">̂</mo></mover><mi>h</mi><mrow><mo stretchy="true" form="prefix">(</mo><mi>b</mi><mo stretchy="true" form="postfix">)</mo></mrow></msubsup></mrow><mrow><munder><mo>∑</mo><mrow><mi>h</mi><mo>∈</mo><mi>s</mi></mrow></munder><msubsup><mi>m</mi><mi>h</mi><mrow><mo stretchy="true" form="prefix">(</mo><mi>b</mi><mo stretchy="true" form="postfix">)</mo></mrow></msubsup><msub><mi>N</mi><mi>h</mi></msub></mrow></mfrac><mo>,</mo><mspace width="2.0em"></mspace><msubsup><mover><mi>w</mi><mo accent="true">‾</mo></mover><mi>s</mi><mrow><mo stretchy="true" form="prefix">(</mo><mi>b</mi><mo stretchy="true" form="postfix">)</mo></mrow></msubsup><mo>=</mo><mfrac><mrow><mn>1000</mn><munder><mo>∑</mo><mrow><mi>h</mi><mo>∈</mo><mi>s</mi></mrow></munder><msubsup><mi>m</mi><mi>h</mi><mrow><mo stretchy="true" form="prefix">(</mo><mi>b</mi><mo stretchy="true" form="postfix">)</mo></mrow></msubsup><msubsup><mi>T</mi><mi>h</mi><mtext mathvariant="normal">haul</mtext></msubsup></mrow><mrow><munder><mo>∑</mo><mrow><mi>h</mi><mo>∈</mo><mi>s</mi></mrow></munder><msubsup><mi>m</mi><mi>h</mi><mrow><mo stretchy="true" form="prefix">(</mo><mi>b</mi><mo stretchy="true" form="postfix">)</mo></mrow></msubsup><msub><mi>N</mi><mi>h</mi></msub></mrow></mfrac><mo>,</mo><mspace width="2.0em"></mspace><msubsup><mover><mi>C</mi><mo accent="true">̂</mo></mover><mi>s</mi><mrow><mo stretchy="true" form="prefix">(</mo><mi>b</mi><mo stretchy="true" form="postfix">)</mo></mrow></msubsup><mo>=</mo><mfrac><mrow><mn>1000</mn><mspace width="0.167em"></mspace><msubsup><mi>T</mi><mi>s</mi><mtext mathvariant="normal">blend</mtext></msubsup></mrow><msubsup><mover><mi>w</mi><mo accent="true">‾</mo></mover><mi>s</mi><mrow><mo stretchy="true" form="prefix">(</mo><mi>b</mi><mo stretchy="true" form="postfix">)</mo></mrow></msubsup></mfrac></mrow><annotation encoding="application/x-tex">\hat{\mathbf{q}}_s^{(b)} = \frac{\sum_{h \in s} m_h^{(b)} N_h \, \hat{\mathbf{q}}_h^{(b)}}{\sum_{h \in s} m_h^{(b)} N_h}, \qquad \bar{w}_s^{(b)} = \frac{1000 \sum_{h \in s} m_h^{(b)} T_h^{\text{haul}}}{\sum_{h \in s} m_h^{(b)} N_h}, \qquad \hat{C}_s^{(b)} = \frac{1000 \, T_s^{\text{blend}}}{\bar{w}_s^{(b)}}</annotation></semantics></math></li>
 </ol>
 </div>
-<div id="single-vessel-single-haul-strata-v_s-1-including-h_s-1-option-a-variance-borrowing" class="section level3" number="3.5.2">
-<h3><span class="header-section-number">3.5.2</span> Single-Vessel &amp;
+<div id="single-vessel-single-haul-strata-v_s-1-including-h_s-1-option-a-variance-borrowing" class="section level3" number="3.6.2">
+<h3><span class="header-section-number">3.6.2</span> Single-Vessel &amp;
 Single-Haul Strata
 (<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mi>V</mi><mi>s</mi></msub><mo>=</mo><mn>1</mn></mrow><annotation encoding="application/x-tex">V_s = 1</annotation></semantics></math>,
 Including
@@ -2728,8 +2836,8 @@ residual overdispersion
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><msqrt><mover><mi>d</mi><mo accent="true">̂</mo></mover></msqrt><annotation encoding="application/x-tex">\sqrt{\hat{d}}</annotation></semantics></math>.)</em></li>
 </ol>
 </div>
-<div id="coupled-3-stage-age-bootstrap-compiled-c-csr-engine-effective-sample-size-formulas" class="section level3" number="3.5.3">
-<h3><span class="header-section-number">3.5.3</span> Coupled 3-Stage Age
+<div id="coupled-3-stage-age-bootstrap-compiled-c-csr-engine-effective-sample-size-formulas" class="section level3" number="3.6.3">
+<h3><span class="header-section-number">3.6.3</span> Coupled 3-Stage Age
 Bootstrap, Compiled C CSR Engine, &amp; Effective Sample Size
 Formulas</h3>
 <p>When <code>AGE = TRUE</code>, replicate
@@ -2959,6 +3067,22 @@ length-at-age columns
 in <code>alk_borrow = &quot;ialk&quot;</code>.</td>
 </tr>
 <tr class="even">
+<td align="left"><code>conditional</code></td>
+<td align="left"><code>character</code> (<code>&quot;none&quot;</code>)</td>
+<td align="left">Optional conditional composition mode:
+<code>&quot;none&quot;</code>, <code>&quot;caal&quot;</code>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mrow><mo stretchy="true" form="prefix">(</mo><mi>A</mi><mo>∣</mo><msub><mi>L</mi><mtext mathvariant="normal">bin</mtext></msub><mo stretchy="true" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">P(A \mid L_{\text{bin}})</annotation></semantics></math>
+for SS3), <code>&quot;claa&quot;</code> (catch-weighted
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mi>P</mi><mrow><mo stretchy="true" form="prefix">(</mo><msub><mi>L</mi><mtext mathvariant="normal">bin</mtext></msub><mo>∣</mo><mi>A</mi><mo stretchy="true" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">P(L_{\text{bin}} \mid A)</annotation></semantics></math>),
+or <code>&quot;both&quot;</code>.</td>
+</tr>
+<tr class="odd">
+<td align="left"><code>min_cond_samp</code></td>
+<td align="left"><code>integer</code> (<code>1L</code>)</td>
+<td align="left">Minimum aged specimens required to emit a CAAL
+length-bin slice or CLAA age-class slice.</td>
+</tr>
+<tr class="even">
 <td align="left"><code>boot_ess</code></td>
 <td align="left"><code>logical</code> (<code>TRUE</code>)</td>
 <td align="left">When <code>TRUE</code>, runs the 3-stage bootstrap
@@ -3150,6 +3274,37 @@ and Total Variation Distance
 <code>MONTH</code>, <code>YAGM_NHAUL</code>, <code>YAGM_NVESSEL</code>,
 <code>DEFF_BORROW</code> (borrowed cluster design effect
 <math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><msub><mover><mi>d</mi><mo accent="true">̂</mo></mover><mtext mathvariant="normal">borrow</mtext></msub><mrow><mo stretchy="true" form="prefix">(</mo><mi>s</mi><mo stretchy="true" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">\hat{d}_{\text{borrow}}(s)</annotation></semantics></math>).</li>
+</ul></li>
+<li><strong><code>caal_single</code> &amp;
+<code>caal_by_gear</code></strong> <em>(when <code>conditional</code> is
+<code>&quot;caal&quot;</code> or <code>&quot;both&quot;</code>)</em>:
+<ul>
+<li><code>YEAR</code>, <code>[GEAR,]</code>, <code>[SEX,]</code>,
+<code>LENGTH</code> (SS3 <code>Lbin_lo = Lbin_hi</code>),
+<code>AGE</code>, <code>FREQ</code>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mover><mi>P</mi><mo accent="true">̂</mo></mover><mrow><mo stretchy="true" form="prefix">(</mo><mi>A</mi><mo>∣</mo><msub><mi>L</mi><mtext mathvariant="normal">bin</mtext></msub><mo stretchy="true" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">\hat{P}(A \mid L_{\text{bin}})</annotation></semantics></math>,
+summing to <code>1.0</code> per length bin), <code>NSAMP_BIN</code>,
+<code>NHAUL_BIN</code>, <code>NVESSEL_BIN</code>,
+<code>DEFF_CAAL_BORROW</code>, <code>BootESS</code>
+(<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mo>≤</mo><mtext mathvariant="normal">NSAMP_BIN</mtext></mrow><annotation encoding="application/x-tex">\le \text{NSAMP\_BIN}</annotation></semantics></math>),
+<code>BootESS_VR</code>, <code>BootESS_MC_CV</code>,
+<code>BOOT_POS_PROP</code>, <code>BOOT_MEAN</code>,
+<code>BOOT_SD</code>, <code>CI_LO</code>, <code>CI_HI</code>.</li>
+</ul></li>
+<li><strong><code>claa_single</code> &amp;
+<code>claa_by_gear</code></strong> <em>(when <code>conditional</code> is
+<code>&quot;claa&quot;</code> or <code>&quot;both&quot;</code>)</em>:
+<ul>
+<li><code>YEAR</code>, <code>[GEAR,]</code>, <code>[SEX,]</code>,
+<code>AGE</code>, <code>LENGTH</code>, <code>FREQ</code> (catch-weighted
+<math display="inline" xmlns="http://www.w3.org/1998/Math/MathML"><semantics><mrow><mover><mi>P</mi><mo accent="true">̂</mo></mover><mrow><mo stretchy="true" form="prefix">(</mo><msub><mi>L</mi><mtext mathvariant="normal">bin</mtext></msub><mo>∣</mo><mi>A</mi><mo stretchy="true" form="postfix">)</mo></mrow></mrow><annotation encoding="application/x-tex">\hat{P}(L_{\text{bin}} \mid A)</annotation></semantics></math>,
+summing to <code>1.0</code> per age), <code>CATCH_AGE_PROP</code>,
+<code>MEAN_LEN_AT_AGE</code>, <code>SD_LEN_AT_AGE</code>,
+<code>NSAMP_AGE_CLASS</code>, <code>ALK_METHOD</code>,
+<code>BootESS</code>, <code>BootESS_VR</code>,
+<code>BootESS_MC_CV</code>, <code>BOOT_POS_PROP</code>,
+<code>BOOT_MEAN</code>, <code>BOOT_SD</code>, <code>CI_LO</code>,
+<code>CI_HI</code>.</li>
 </ul></li>
 </ol>
 <hr />
@@ -4005,6 +4160,14 @@ diagnostics (<code>ALK_METHOD</code>, <code>ALK_EXACT_COV</code>,
 <code>MEAN_AGE</code>, <code>BOOT_MEAN_AGE</code>,
 <code>MAX_ABS_BIAS</code>, and <code>QA_FLAG</code>) when
 <code>AGE = TRUE</code>.</li>
+<li><strong><code>$caal_qa</code> &amp; <code>$claa_qa</code></strong>:
+When <code>conditional</code> includes <code>&quot;caal&quot;</code> and/or
+<code>&quot;claa&quot;</code>, <code>fma_diagnose()</code> automatically adds
+annual conditional QA tables auditing fleetwide intra-haul age-at-length
+clustering (<code>DEFF_CAAL = NSAMP_CAAL / TOTAL_BootESS_CAAL</code>),
+single-vessel bin fraction (<code>PROP_V1_BINS</code>), positive
+bootstrap coverage (<code>MEAN_POS_PROP</code>), and age-specific
+length-at-age <code>MEDIAN_BootESS_CLAA</code>.</li>
 </ul>
 <div id="harmonic-mean-vs.-variance-ratio-consistency-bootess-vs.-bootess_vr" class="section level2" number="6.1">
 <h2><span class="header-section-number">6.1</span> 1. Harmonic-Mean
@@ -5161,14 +5324,24 @@ Template (Single-Fleet &amp; Multi-Gear SS3 Formatting)</h2>
 <span id="cb24-85"><a href="#cb24-85" tabindex="-1"></a>  <span class="at">check.names =</span> <span class="cn">FALSE</span></span>
 <span id="cb24-86"><a href="#cb24-86" tabindex="-1"></a>)</span>
 <span id="cb24-87"><a href="#cb24-87" tabindex="-1"></a></span>
-<span id="cb24-88"><a href="#cb24-88" tabindex="-1"></a><span class="co"># 5. Review full QA diagnostics &amp; archive confidential run output safely</span></span>
-<span id="cb24-89"><a href="#cb24-89" tabindex="-1"></a>pcod_qa <span class="ot">&lt;-</span> <span class="fu">fma_diagnose</span>(pcod_comp)</span>
-<span id="cb24-90"><a href="#cb24-90" tabindex="-1"></a><span class="fu">print</span>(pcod_qa<span class="sc">$</span>length_qa)</span>
-<span id="cb24-91"><a href="#cb24-91" tabindex="-1"></a><span class="fu">print</span>(pcod_qa<span class="sc">$</span>age_qa)</span>
-<span id="cb24-92"><a href="#cb24-92" tabindex="-1"></a><span class="fu">saveRDS</span>(pcod_comp, <span class="at">file =</span> <span class="st">&quot;outputs/confidential/bs_pcod_catch_comp_2024.rds&quot;</span>)</span>
-<span id="cb24-93"><a href="#cb24-93" tabindex="-1"></a></span>
-<span id="cb24-94"><a href="#cb24-94" tabindex="-1"></a>DBI<span class="sc">::</span><span class="fu">dbDisconnect</span>(afsc)</span>
-<span id="cb24-95"><a href="#cb24-95" tabindex="-1"></a>DBI<span class="sc">::</span><span class="fu">dbDisconnect</span>(akfin)</span></code></pre></div>
+<span id="cb24-88"><a href="#cb24-88" tabindex="-1"></a><span class="co"># 4B. Optional: Stock Synthesis Conditional Age-at-Length (CAAL, Lbin_lo = Lbin_hi = LENGTH)</span></span>
+<span id="cb24-89"><a href="#cb24-89" tabindex="-1"></a><span class="co"># pcod_caal &lt;- FMA_ISS(raw_data = pcod_raw, SEX = FALSE, len_bins = seq(0.5, 118.5, 2),</span></span>
+<span id="cb24-90"><a href="#cb24-90" tabindex="-1"></a><span class="co">#                      AGE = TRUE, conditional = &quot;caal&quot;, boot_ess = TRUE, boot_n = 500L)</span></span>
+<span id="cb24-91"><a href="#cb24-91" tabindex="-1"></a><span class="co"># caal_wide &lt;- dcast(pcod_caal$caal_single, YEAR + LENGTH + BootESS ~ AGE, value.var = &quot;FREQ&quot;)</span></span>
+<span id="cb24-92"><a href="#cb24-92" tabindex="-1"></a><span class="co"># SS3_FSH_CAAL_1FLT &lt;- data.frame(</span></span>
+<span id="cb24-93"><a href="#cb24-93" tabindex="-1"></a><span class="co">#   Year = caal_wide$YEAR, Seas = 1L, FltSvy = 1L, Gender = 0L, Part = 0L, Ageerr = 1L,</span></span>
+<span id="cb24-94"><a href="#cb24-94" tabindex="-1"></a><span class="co">#   Lbin_lo = caal_wide$LENGTH, Lbin_hi = caal_wide$LENGTH,</span></span>
+<span id="cb24-95"><a href="#cb24-95" tabindex="-1"></a><span class="co">#   Nsamp = round(caal_wide$BootESS, 2), caal_wide[, -(1:3)], check.names = FALSE</span></span>
+<span id="cb24-96"><a href="#cb24-96" tabindex="-1"></a><span class="co"># )</span></span>
+<span id="cb24-97"><a href="#cb24-97" tabindex="-1"></a></span>
+<span id="cb24-98"><a href="#cb24-98" tabindex="-1"></a><span class="co"># 5. Review full QA diagnostics &amp; archive confidential run output safely</span></span>
+<span id="cb24-99"><a href="#cb24-99" tabindex="-1"></a>pcod_qa <span class="ot">&lt;-</span> <span class="fu">fma_diagnose</span>(pcod_comp)</span>
+<span id="cb24-100"><a href="#cb24-100" tabindex="-1"></a><span class="fu">print</span>(pcod_qa<span class="sc">$</span>length_qa)</span>
+<span id="cb24-101"><a href="#cb24-101" tabindex="-1"></a><span class="fu">print</span>(pcod_qa<span class="sc">$</span>age_qa)</span>
+<span id="cb24-102"><a href="#cb24-102" tabindex="-1"></a><span class="fu">saveRDS</span>(pcod_comp, <span class="at">file =</span> <span class="st">&quot;outputs/confidential/bs_pcod_catch_comp_2024.rds&quot;</span>)</span>
+<span id="cb24-103"><a href="#cb24-103" tabindex="-1"></a></span>
+<span id="cb24-104"><a href="#cb24-104" tabindex="-1"></a>DBI<span class="sc">::</span><span class="fu">dbDisconnect</span>(afsc)</span>
+<span id="cb24-105"><a href="#cb24-105" tabindex="-1"></a>DBI<span class="sc">::</span><span class="fu">dbDisconnect</span>(akfin)</span></code></pre></div>
 <hr />
 </div>
 </div>

@@ -29,6 +29,14 @@ A named list (\code{class = c("fma_diagnostics", "list")}) containing:
     \code{DEFF_AGE_REALIZED}, \code{BootESS_LEN}, \code{AGE_TO_LEN_ESS},
     \code{BOTTLENECK}, \code{MEAN_AGE}, \code{BOOT_MEAN_AGE}, \code{MAX_ABS_BIAS},
     \code{QA_FLAG}), or \code{NULL} when \code{AGE = FALSE}.
+  \item \code{caal_qa}: Annual Conditional Age-at-Length QA \code{data.table}
+    (\code{YEAR}, \code{N_LBINS}, \code{NSAMP_CAAL}, \code{TOTAL_BootESS_CAAL},
+    \code{DEFF_CAAL}, \code{PROP_V1_BINS}, \code{MEAN_POS_PROP}, \code{MAX_ABS_BIAS},
+    \code{QA_FLAG}) when \code{caal_single} is present.
+  \item \code{claa_qa}: Annual Conditional Length-at-Age QA \code{data.table}
+    (\code{YEAR}, \code{ALK_METHOD}, \code{N_AGES}, \code{NSAMP_CLAA},
+    \code{MEDIAN_BootESS_CLAA}, \code{MIN_BootESS_CLAA}, \code{MEAN_MC_CV},
+    \code{MAX_ABS_BIAS}, \code{QA_FLAG}) when \code{claa_single} is present.
 }
 }
 \description{

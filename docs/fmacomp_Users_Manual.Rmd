@@ -315,6 +315,17 @@ You control how those years are handled via **`alk_borrow`** and **`min_ages`**:
 **Coupled Bootstrap Uncertainty Under `"ialk"` and `"pool"`:** Even when a target year has `NSAMP_AGE = 0` within-year otoliths, `BootESS` is **fully propagated**: in every bootstrap replicate $b$, `fmacomp` resamples the target year's vessels/hauls/lengths **and** resamples all reference years' otolith vessels/hauls/specimens, rebuilds $\hat{P}^{(b)}(L \mid A)$ or $\hat{P}_{\text{pool}}^{(b)}(A \mid L)$ from scratch, and re-runs the EM / forward projection!
 </div>
 
+## Generating Conditional Age-at-Length (`CAAL`) & Conditional Length-at-Age (`CLAA`)
+
+In addition to marginal compositions, `FMA_ISS()` and `compute_catch_compositions()` can generate **conditional** compositions with 3-stage bootstrap `BootESS` via **`conditional`** and **`min_cond_samp`** (requiring zero extra SQL queries):
+
+| `conditional` Mode | Output Tables Added | Conditioning Direction | Primary Assessment Use Case |
+| :--- | :--- | :--- | :--- |
+| **`"none"`** *(Default)* | *(None)* | Marginal `P(L)` and `P(A)` | Standard marginal length/age workflows. |
+| **`"caal"`** | `caal_single`, `caal_by_gear` | **$\hat{P}(A \mid L_{\text{bin}})$** *(sums to `1.0` across `AGE` per `LENGTH` bin)* | **Stock Synthesis (`SS3.30`) Conditional Age-at-Length** (`Lbin_lo = Lbin_hi = LENGTH`): estimates von Bertalanffy growth + CV internally without double-counting marginal fishery length comps! |
+| **`"claa"`** | `claa_single`, `claa_by_gear` | **$\hat{P}(L_{\text{bin}} \mid A)$** *(sums to `1.0` across `LENGTH` bins per `AGE`)* | **Catch-Weighted Size-at-Age**: Bayes-inverts the 1-cm catch-weighted `(L, A)` surface to remove length-stratified otolith quota bias; outputs `FREQ`, `MEAN_LEN_AT_AGE`, `SD_LEN_AT_AGE`, and coupled `BootESS` for RTMB/TMB growth models, empirical weight-at-age, and gear-selectivity checks. |
+| **`"both"`** | Both `caal_*` and `claa_*` | Both directions | Full diagnostic & integrated/standalone modeling suite in a single bootstrap pass. |
+
 ## Complete Parameter Reference & Selection Guide
 
 | Parameter | Default | Practical Guidance |
@@ -335,6 +346,8 @@ You control how those years are handled via **`alk_borrow`** and **`min_ages`**:
 | `min_ages` | `1L` | Minimum annual otoliths required for an `"annual"` ALK. Raising `min_ages` to `25L`--`50L` prevents noisy 5-otolith years from using an unpooled annual key! |
 | `ialk_smooth_sd` | `1.5` | Gaussian kernel SD (cm) smoothing $\hat{P}(L \mid A)$ across 1-cm bins (`1.5` cm works well for most gadids/flatfish; use `2.0`--`2.5` cm for very sparse otolith collections). |
 | `ialk_max_iter`, `ialk_tol` | `200L`, `1e-7` | EM iteration cap and L-infinity convergence threshold on age proportions $\boldsymbol{\pi}$. |
+| `conditional` | `"none"` | `"none"`, `"caal"` ($P(A \mid L_{\text{bin}})$ for SS3), `"claa"` (catch-weighted $P(L_{\text{bin}} \mid A)$ + mean length-at-age), or `"both"`. Automatically enables `AGE = TRUE` when not `"none"`. |
+| `min_cond_samp` | `1L` | Minimum aged otoliths required to emit a CAAL length-bin row or CLAA age-class row (`1L` keeps all observed bins for SS3; `3L`--`5L` trims ultra-sparse tail slices). |
 | `boot_ess` | `TRUE` | Runs the 3-stage (`Vessel -> Haul -> Fish/Otolith`) bootstrap with Option A Dirichlet-Multinomial single-vessel variance borrowing. |
 | `boot_n` | `500L` | `500L` gives `~3%--4%` Monte Carlo CV in seconds; bump to `1000L`--`2000L` for final SAFE tables or if `BootESS_MC_CV > 0.10`. |
 | `boot_seed` | `NULL` | Always set an integer seed (e.g., `2024L`) in production scripts so `Nsamp` is 100% reproducible. |
@@ -350,7 +363,9 @@ You control how those years are handled via **`alk_borrow`** and **`min_ages`**:
   * `comp$age_by_gear` (`[[4]]`): Annual gear-specific marginal age compositions.
   * `comp$catch_coverage` (`[[5]]`): Annual catch coverage, `AVEWT` tier shares, and catch-reweighting shift metrics.
   * `comp$borrowed_deff` (`[[6]]`): Stratum-level vessel/haul counts and borrowed Option A design effects (`DEFF_BORROW`).
-* **`fma_diagnose(comp)`** accepts **both** return formats seamlessly!
+  * `comp$caal_single`, `comp$caal_by_gear` *(when `conditional` is `"caal"` or `"both"`)*: Empirical $\hat{P}(A \mid L_{\text{bin}})$ with `NSAMP_BIN`, `NVESSEL_BIN`, `DEFF_CAAL_BORROW`, `BootESS` ($\le \text{NSAMP\_BIN}$), `BOOT_POS_PROP`, and 95% envelopes.
+  * `comp$claa_single`, `comp$claa_by_gear` *(when `conditional` is `"claa"` or `"both"`)*: Catch-weighted $\hat{P}(L_{\text{bin}} \mid A)$ with `CATCH_AGE_PROP`, `MEAN_LEN_AT_AGE`, `SD_LEN_AT_AGE`, `NSAMP_AGE_CLASS`, `ALK_METHOD`, `BootESS`, and 95% envelopes.
+* **`fma_diagnose(comp)`** accepts **all** return formats seamlessly (automatically adding `$caal_qa` and `$claa_qa` when conditional tables are present)!
 
 ---
 
@@ -424,9 +439,10 @@ SS3_LEN_2SEX <- data.frame(
 )
 ```
 
-## Recipe 3: Marginal Fishery Age Compositions (`Lbin_lo = -1`, `Lbin_hi = -1`)
+## Recipe 3: Marginal & Conditional (`CAAL`) Fishery Age Compositions for SS3.30
 
 ```r
+# 3A. Marginal Fishery Age Compositions (Lbin_lo = -1, Lbin_hi = -1)
 af_wide <- dcast(comp_1cm$age_single, YEAR + BootESS ~ AGE, value.var = "FREQ")
 SS3_AGE_1FLT <- data.frame(
   Year    = af_wide$YEAR,
@@ -441,6 +457,28 @@ SS3_AGE_1FLT <- data.frame(
   af_wide[, -(1:2)],
   check.names = FALSE
 )
+
+# 3B. Conditional Age-at-Length (CAAL: conditional = "caal" or "both")
+# Each (YEAR, LENGTH) row has Lbin_lo = LENGTH, Lbin_hi = LENGTH, and Nsamp = BootESS (<= NSAMP_BIN)
+# comp_caal <- FMA_ISS(raw_data = pcod_raw, SEX = FALSE, len_bins = seq(0.5, 118.5, 2),
+#                      AGE = TRUE, conditional = "caal", boot_ess = TRUE, boot_n = 500L)
+caal_wide <- dcast(comp_caal$caal_single, YEAR + LENGTH + BootESS ~ AGE, value.var = "FREQ")
+SS3_CAAL_1FLT <- data.frame(
+  Year    = caal_wide$YEAR,
+  Seas    = 1L,
+  FltSvy  = 1L,
+  Gender  = 0L,
+  Part    = 0L,
+  Ageerr  = 1L,
+  Lbin_lo = caal_wide$LENGTH,
+  Lbin_hi = caal_wide$LENGTH,
+  Nsamp   = round(caal_wide$BootESS, 2),
+  caal_wide[, -(1:3)],
+  check.names = FALSE
+)
+
+# Note for Two-Sex SS3 CAAL (`SEX = TRUE`): filter `SEX %in% c("1", "2")` and map
+# `Gender = ifelse(SEX == "1", 1L, 2L)` (with zero columns padded for the opposite sex per SS3 convention).
 ```
 
 ## Recipe 4: MSA Rule-of-Three Confidentiality Screening (`fma_screen_summary()`)
@@ -481,11 +519,13 @@ knitr::kable(screened_public, caption = "Automatic MSA Rule-of-Three Suppression
 
 # Diagnostics Reference & Interpretation Manual
 
-Running **`qa <- fma_diagnose(comp)`** distills all composition, coverage, weighting, and bootstrap columns into three clean tables:
+Running **`qa <- fma_diagnose(comp)`** distills all composition, coverage, weighting, and bootstrap columns into up to five clean tables:
 
 1. **`qa$length_qa`**: Annual single-fleet length, catch-coverage, `AVEWT` tier, reweighting shift, and bootstrap QA (`QA_FLAG`).
 2. **`qa$gear_length_qa`**: Gear-specific (`TRW`, `HAL`, `POT`) length sample sizes, `BootESS`, `DEFF_REALIZED`, `ESS_PER_HAUL`, and `MAX_ABS_BIAS`.
 3. **`qa$age_qa`**: Annual coupled ALK age diagnostics (`ALK_METHOD`, `ALK_EXACT_COV`, `BootESS_AGE`, `AGE_TO_LEN_ESS`, `BOTTLENECK`, `MEAN_AGE`, `BOOT_MEAN_AGE`, and `QA_FLAG`).
+4. **`qa$caal_qa`** *(when `conditional` includes `"caal"`)*: Annual Conditional Age-at-Length clustering (`DEFF_CAAL`), total effective vs. raw otolith sample sizes (`TOTAL_BootESS_CAAL` vs. `NSAMP_CAAL`), single-vessel bin share (`PROP_V1_BINS`), and replicate coverage (`MEAN_POS_PROP`).
+5. **`qa$claa_qa`** *(when `conditional` includes `"claa"`)*: Annual Catch-Weighted Conditional Length-at-Age summary (`N_AGES`, `MEDIAN_BootESS_CLAA`, `MIN_BootESS_CLAA`, `MEAN_MC_CV`, `MAX_ABS_BIAS`, and `QA_FLAG`).
 
 Below is a practical guide to **what each diagnostic measures**, **what normal vs. abnormal values look like**, and **how to respond**.
 
@@ -618,6 +658,28 @@ Every composition row includes `BOOT_MEAN`, `BOOT_SD`, `CI_LO` (`2.5%`), and `CI
 
 ---
 
+## Diagnostic 8: Conditional `CAAL` ($P(A \mid L)$) & `CLAA` ($P(L \mid A)$) Diagnostics (`$caal_qa` & `$claa_qa`)
+
+When `conditional = "caal"`, `"claa"`, or `"both"`, `fma_diagnose()` audits the conditional slices directly:
+
+### Interpreting `qa$caal_qa` (Stock Synthesis Conditional Age-at-Length)
+
+* **`DEFF_CAAL = NSAMP_CAAL / TOTAL_BootESS_CAAL`** *(Fleetwide Intra-Haul Age-at-Length Clustering)*:
+  * **`1.0 -- 1.8` (Typical)**: Conditioning on narrow `1-cm` or `2-cm` length bins removes most size-schooling correlation, so `TOTAL_BootESS_CAAL` typically retains `55%--95%` of raw otolith count `NSAMP_CAAL` (while individual clustered bins are properly down-weighted and capped at `<= NSAMP_BIN`).
+  * **`> 3.0` (`HIGH_CAAL_CLUSTERING(DEFF>3)`)**: Either `len_bins` are wide (`>= 5` cm, allowing within-bin cohort clustering across vessels) or many otoliths per cm were taken from very few vessels (`NVESSEL_AGE` low). Using raw `NSAMP_BIN` in SS3 instead of `BootESS` would over-weight CAAL by more than `3x`!
+* **`PROP_V1_BINS`** *(Share of length bins observed on only 1 vessel)*:
+  * **`<= 0.35`**: Most length bins have direct multi-vessel resampling.
+  * **`> 0.50` (`HIGH_SINGLE_VESSEL_BINS(>50%)`)**: Over half of active length bins had `NVESSEL_BIN == 1` and relied on Option A `DEFF_CAAL_BORROW`. Consider `2-cm` `len_bins` or `min_cond_samp = 2L` so adjacent 1-cm single-otolith bins pool across vessels.
+* **`MEAN_POS_PROP`** *(Average fraction of bootstrap draws hitting each length bin)*:
+  * **`< 0.70` (`SPARSE_BIN_COVERAGE(<70%)`)**: Otoliths came from only a couple of vessels per bin so $>30\%$ of vessel-bootstrap draws had $n_{y,k}^{(b)} = 0$ (`BootESS` is still unbiased conditional on $n_{y,k}^{(b)} > 0$, but widening `len_bins` improves bin stability).
+
+### Interpreting `qa$claa_qa` (Catch-Weighted Conditional Length-at-Age)
+
+* **`MEDIAN_BootESS_CLAA` vs. `MIN_BootESS_CLAA`**: Dominant middle ages typically achieve high `BootESS`, whereas rare plus-group or newly recruiting ages have smaller `MIN_BootESS_CLAA`. Raise `min_cond_samp` (e.g., `5L` or `10L`) if fitting external growth curves so noisy 1-specimen ages are excluded.
+* **Checking `MEAN_LEN_AT_AGE` & `SD_LEN_AT_AGE` on `claa_single` / `claa_by_gear`**: Comparing `MEAN_LEN_AT_AGE` across `claa_by_gear` (`TRW` vs. `POT` vs. `HAL`) immediately reveals gear-specific size-selectivity at age (e.g., `POT` catching larger Age-4 fish than `TRW`) while eliminating length-stratified otolith quota distortion!
+
+---
+
 ## Master `QA_FLAG` Action Matrix
 
 | `QA_FLAG` Emitted by `fma_diagnose()` | Trigger Threshold | Immediate Diagnostic Check | Recommended Fix |
@@ -631,6 +693,10 @@ Every composition row includes `BOOT_MEAN`, `BOOT_SD`, `CI_LO` (`2.5%`), and `CI
 | `"BORROWED_ALK(ialk)"` / `"(pool)"` | `ALK_METHOD != "annual"` | Informational tag on years with `< min_ages` otoliths. | Verify diagonal cohort continuity on `YEAR × AGE` bubble plot; omit in SS3 if model already fits lengths! |
 | `"LOW_EXACT_ALK(<85%)"` | `ALK_EXACT_COV < 0.85` | $>15\%$ of catch lengths lacked exact 1-cm otoliths and used 5-cm coarse fallback. | Check `NSAMP_AGE`; if `NSAMP_AGE` is very small (`< 25`), consider raising `min_ages = 25L` with `alk_borrow = "ialk"`. |
 | `"AGE_HM_VR_DIVERGENCE"` | `AGE_ESS_RATIO < 0.65` or `> 1.40` | Check `NVESSEL_AGE`, `NSAMP_AGE`, and `MAX_ABS_BIAS`. | Retain `BootESS_AGE` if clustering-driven; raise `min_ages` if driven by `< 15` otoliths. |
+| `"HIGH_CAAL_CLUSTERING(DEFF>3)"` | `DEFF_CAAL > 3.0` | High intra-vessel age correlation within length bins. | Always use `BootESS` (not `NSAMP_BIN`) in SS3 CAAL; check if `len_bins` are overly wide. |
+| `"HIGH_SINGLE_VESSEL_BINS(>50%)"` | `PROP_V1_BINS > 0.50` | Over half of CAAL length bins had only 1 vessel. | Use 2-cm `len_bins` or set `min_cond_samp = 2L`--`3L` to pool sparse 1-cm tail bins. |
+| `"SPARSE_BIN_COVERAGE(<70%)"` | `MEAN_POS_PROP < 0.70` | Few vessels sampled each length bin (`>30%` zero draws). | Widen `len_bins` (e.g., 2-cm) or increase `min_cond_samp`. |
+| `"CLAA_BOOT_BIAS(>0.03)"` | `claa_qa$MAX_ABS_BIAS > 0.03` | Sparse age classes shifting under ALK fallback. | Increase `min_cond_samp` (e.g., `5L`--`10L`) to drop ultra-rare age classes. |
 
 ---
 
@@ -801,9 +867,10 @@ Look at what `qa_default$length_qa` caught immediately:
 ```{r walkthrough-tuned}
 run_tuned <- compute_catch_compositions(
   all_length_dt = walk_obs, catch_dt = walk_catch, avwt_tables = walk_avwt,
-  species = 202, SEX = FALSE, min_lengths = 10L, len_bins = seq(15.5, 100.5, 1),
+  species = 202, SEX = FALSE, min_lengths = 10L, len_bins = seq(15.5, 99.5, 2),
   AGE = TRUE, age_dt = walk_ages, min_age = 1L, max_age = 12L,
-  alk_borrow = "ialk", boot_ess = TRUE, boot_n = 500L, boot_seed = 99L
+  alk_borrow = "ialk", conditional = "both", min_cond_samp = 2L,
+  boot_ess = TRUE, boot_n = 500L, boot_seed = 99L
 )
 
 qa_tuned <- fma_diagnose(run_tuned)
@@ -844,6 +911,31 @@ knitr::kable(
   )],
   caption = "Tuned `fma_diagnose(run_tuned)$age_qa` (Showing 2021 Length Bottleneck, 2023 IALK Bridging, & 2024 Otolith Bottleneck)"
 )
+
+knitr::kable(
+  qa_tuned$caal_qa[, .(
+    YEAR, N_LBINS, NSAMP_CAAL,
+    TOT_BootESS = round(TOTAL_BootESS_CAAL, 1),
+    DEFF_CAAL   = round(DEFF_CAAL, 2),
+    V1_PROP     = round(PROP_V1_BINS, 2),
+    POS_PROP    = round(MEAN_POS_PROP, 2),
+    MAX_BIAS    = round(MAX_ABS_BIAS, 4),
+    QA_FLAG
+  )],
+  caption = "Tuned `fma_diagnose(run_tuned)$caal_qa`: Annual Stock Synthesis Conditional Age-at-Length (`CAAL`) QA"
+)
+
+knitr::kable(
+  qa_tuned$claa_qa[, .(
+    YEAR, ALK_METHOD, N_AGES, NSAMP_CLAA,
+    MED_BootESS = round(MEDIAN_BootESS_CLAA, 1),
+    MIN_BootESS = round(MIN_BootESS_CLAA, 1),
+    MEAN_MC_CV  = round(MEAN_MC_CV, 3),
+    MAX_BIAS    = round(MAX_ABS_BIAS, 4),
+    QA_FLAG
+  )],
+  caption = "Tuned `fma_diagnose(run_tuned)$claa_qa`: Annual Catch-Weighted Conditional Length-at-Age (`CLAA`) QA"
+)
 ```
 
 ### Reading the Tuned Diagnostic Tables Year by Year
@@ -865,7 +957,7 @@ aqa <- qa_tuned$age_qa
 # Panel A: 2022 Catch-Weighted vs. Raw Unweighted Length Composition + 95% Bootstrap Ribbon
 lf22 <- run_tuned$length_single[YEAR == 2022 & LENGTH >= 20 & LENGTH <= 95]
 raw22 <- walk_obs[YEAR == 2022, .(N = sum(SUM_FREQUENCY)),
-                  by = .(LENGTH = map_to_len_bins(LENGTH, seq(15.5, 100.5, 1)))]
+                  by = .(LENGTH = map_to_len_bins(LENGTH, seq(15.5, 99.5, 2)))]
 raw22[, P_RAW := N / sum(N)]
 cmp22 <- merge(lf22, raw22[, .(LENGTH, P_RAW)], by = "LENGTH", all.x = TRUE)
 cmp22[is.na(P_RAW), P_RAW := 0]
@@ -982,6 +1074,66 @@ legend("topleft", legend = c("Catch-Weighted (MEAN_LEN_WT)", "Raw Observer Sampl
        col = c("#1b365d", "#d95f02"), pch = c(16, 1), lty = c(1, 2), lwd = c(2.4, 2.0), bty = "n", cex = 0.80)
 
 par(op_dash)
+```
+
+## Step 4: Inspecting Conditional `CAAL` ($P(A \mid L)$) & Catch-Weighted `CLAA` ($P(L \mid A)$)
+
+```{r walkthrough-conditional-plots, fig.height=4.8}
+op_c <- par(mfrow = c(1, 2), mar = c(4.3, 4.5, 2.8, 1.2))
+
+# Panel A: CAAL Bin-Level BootESS vs. Raw Otolith Count (NSAMP_BIN) in 2020
+caal20 <- unique(run_tuned$caal_single[YEAR == 2020, .(LENGTH, NSAMP_BIN, BootESS, NVESSEL_BIN)])
+plot(
+  caal20$LENGTH, caal20$NSAMP_BIN, type = "h", lwd = 4, col = "#cbd5e1",
+  ylim = c(0, max(caal20$NSAMP_BIN) * 1.18),
+  xlab = "Length Bin (cm, Lbin_lo = Lbin_hi)", ylab = "Sample Size",
+  main = "A. 2020 SS3 CAAL: Raw NSAMP_BIN vs. BootESS"
+)
+grid(col = "gray88")
+lines(caal20$LENGTH, caal20$NSAMP_BIN, type = "h", lwd = 4.5, col = "#94a3b8")
+points(caal20$LENGTH, caal20$BootESS, pch = 16, col = "#1b365d", cex = 1.05)
+lines(caal20$LENGTH, caal20$BootESS, col = "#1b365d", lwd = 1.8)
+legend(
+  "topright",
+  legend = c(
+    sprintf("Raw Otoliths NSAMP_BIN (Sum = %d)", sum(caal20$NSAMP_BIN)),
+    sprintf("3-Stage CAAL BootESS (Sum = %.0f, DEFF = %.2f)",
+            sum(caal20$BootESS), sum(caal20$NSAMP_BIN) / sum(caal20$BootESS))
+  ),
+  col = c("#94a3b8", "#1b365d"), lwd = c(4.5, 1.8), pch = c(NA, 16), bty = "n", cex = 0.78
+)
+
+# Panel B: Catch-Weighted CLAA Growth Curve (MEAN_LEN_AT_AGE +/- SD) & Gear Selectivity in 2020
+claa20_s <- unique(run_tuned$claa_single[YEAR == 2020, .(AGE, MEAN_LEN_AT_AGE, SD_LEN_AT_AGE)])
+claa20_g <- unique(run_tuned$claa_by_gear[YEAR == 2020, .(GEAR, AGE, MEAN_LEN_AT_AGE)])
+
+plot(
+  claa20_s$AGE, claa20_s$MEAN_LEN_AT_AGE, type = "n",
+  xlim = c(1, 12), ylim = c(15, 102),
+  xlab = "Age (years)", ylab = "Catch-Weighted Mean Length at Age (cm)",
+  main = "B. 2020 Catch-Weighted CLAA Growth & Selectivity"
+)
+grid(col = "gray88")
+polygon(
+  c(claa20_s$AGE, rev(claa20_s$AGE)),
+  c(claa20_s$MEAN_LEN_AT_AGE - claa20_s$SD_LEN_AT_AGE,
+    rev(claa20_s$MEAN_LEN_AT_AGE + claa20_s$SD_LEN_AT_AGE)),
+  col = adjustcolor("#1b6ca8", alpha.f = 0.18), border = NA
+)
+lines(claa20_s$AGE, claa20_s$MEAN_LEN_AT_AGE, lwd = 2.6, col = "#1b365d")
+points(claa20_s$AGE, claa20_s$MEAN_LEN_AT_AGE, pch = 16, col = "#1b365d")
+lines(claa20_g[GEAR == "TRW"]$AGE, claa20_g[GEAR == "TRW"]$MEAN_LEN_AT_AGE, col = "#15803d", lwd = 2.0, lty = 2)
+lines(claa20_g[GEAR == "POT"]$AGE, claa20_g[GEAR == "POT"]$MEAN_LEN_AT_AGE, col = "#d95f02", lwd = 2.0, lty = 3)
+lines(ages_grid, mu_at_age, col = "gray35", lwd = 1.5, lty = 4)
+legend(
+  "bottomright",
+  legend = c("Combined Fishery (+/- 1 SD)", "TRW Catch-at-Age", "POT Catch-at-Age", "True Population vB Curve"),
+  col = c("#1b365d", "#15803d", "#d95f02", "gray35"),
+  lwd = c(2.6, 2.0, 2.0, 1.5), lty = c(1, 2, 3, 4), pch = c(16, NA, NA, NA),
+  bty = "n", cex = 0.76
+)
+
+par(op_c)
 ```
 
 ---

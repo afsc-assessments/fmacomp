@@ -270,6 +270,123 @@ calc_iss_from_replicates <- function(p_hat, P_boot) {
   )
 }
 
+#' Conditional ISS & Envelope Calculator for CAAL and CLAA Replicate Slices
+#'
+#' Handles sparse length-bin or age-class slices where some bootstrap draws may
+#' contain zero specimens (`P_boot[1, b] < 0` sentinel) or where 100% of observed
+#' specimens fall in a single bin (`num_hat == 0`, e.g., juvenile CAAL bins).
+#' Uses the Hulson et al. (2012, Eq. 4) / Stewart & Hamel (2014) plugin
+#' multinomial reference dispersion `sum(p_hat * (1 - p_hat))` so small-sample
+#' boundary draws (`(1, 0, ...)`) remain finite and unbiased down to `n = 1`.
+#' @noRd
+calc_cond_iss_from_replicates <- function(
+  p_hat,
+  P_boot,
+  n_samp_cap = NA_real_,
+  deff_fallback = 1.0,
+  cap_at_nsamp = FALSE
+) {
+  n_k <- length(p_hat)
+  na_vec <- rep(NA_real_, n_k)
+  B_tot <- ncol(P_boot)
+  if (is.null(B_tot) || B_tot < 2L || sum(p_hat) <= 0) {
+    return(list(
+      iss_hm = NA_real_, iss_vr = NA_real_, mc_cv = NA_real_, pos_prop = NA_real_,
+      p_bar = na_vec, p_sd = na_vec, ci_lo = na_vec, ci_hi = na_vec
+    ))
+  }
+
+  pos_cols <- which(P_boot[1L, ] >= 0.0)
+  B_pos    <- length(pos_cols)
+  pos_prop <- B_pos / B_tot
+  if (B_pos == 0L) {
+    return(list(
+      iss_hm = NA_real_, iss_vr = NA_real_, mc_cv = NA_real_, pos_prop = 0.0,
+      p_bar = na_vec, p_sd = na_vec, ci_lo = na_vec, ci_hi = na_vec
+    ))
+  }
+
+  P_sub <- P_boot[, pos_cols, drop = FALSE]
+  p_bar <- rowMeans(P_sub)
+
+  if (B_pos >= 2L) {
+    var_k <- rowSums((P_sub - p_bar)^2) / (B_pos - 1L)
+    p_sd  <- sqrt(pmax(0.0, var_k))
+
+    ci_lo  <- numeric(n_k)
+    ci_hi  <- numeric(n_k)
+    idx_lo <- 1.0 + (B_pos - 1L) * 0.025
+    lo_f   <- as.integer(floor(idx_lo))
+    lo_c   <- as.integer(ceiling(idx_lo))
+    lo_w   <- idx_lo - lo_f
+    idx_hi <- 1.0 + (B_pos - 1L) * 0.975
+    hi_f   <- as.integer(floor(idx_hi))
+    hi_c   <- as.integer(ceiling(idx_hi))
+    hi_w   <- idx_hi - hi_f
+    part_idx <- unique(c(lo_f, lo_c, hi_f, hi_c))
+
+    for (k in which(p_bar > 0.0)) {
+      rk <- sort.int(P_sub[k, ], partial = part_idx)
+      ci_lo[k] <- (1.0 - lo_w) * rk[lo_f] + lo_w * rk[lo_c]
+      ci_hi[k] <- (1.0 - hi_w) * rk[hi_f] + hi_w * rk[hi_c]
+    }
+  } else {
+    var_k <- numeric(n_k)
+    p_sd  <- numeric(n_k)
+    ci_lo <- P_sub[, 1L]
+    ci_hi <- P_sub[, 1L]
+  }
+
+  d_fb <- if (!is.na(deff_fallback) && deff_fallback >= 1.0) deff_fallback else 1.0
+  fb_ess <- if (!is.na(n_samp_cap) && n_samp_cap > 0) {
+    min(as.numeric(n_samp_cap), max(1.0, as.numeric(n_samp_cap) / d_fb))
+  } else {
+    1.0
+  }
+
+  num_hat <- sum(p_hat * (1.0 - p_hat))
+  if (num_hat <= 1e-12 || B_pos < 2L) {
+    return(list(
+      iss_hm = fb_ess, iss_vr = fb_ess, mc_cv = 0.0, pos_prop = pos_prop,
+      p_bar = p_bar, p_sd = p_sd, ci_lo = ci_lo, ci_hi = ci_hi
+    ))
+  }
+
+  z_b    <- colSums((P_sub - p_hat)^2) / num_hat
+  mean_z <- mean(z_b)
+  if (mean_z <= 1e-15) {
+    iss_hm <- fb_ess
+    mc_cv  <- 0.0
+  } else {
+    iss_hm <- 1.0 / mean_z
+    mc_cv  <- stats::sd(z_b) / (mean_z * sqrt(B_pos))
+  }
+
+  sum_var <- sum(var_k)
+  num_vr  <- sum(p_bar * (1.0 - p_bar))
+  iss_vr  <- if (sum_var > 1e-15 && num_vr > 1e-12) num_vr / sum_var else iss_hm
+
+  if (isTRUE(cap_at_nsamp) && !is.na(n_samp_cap) && n_samp_cap > 0) {
+    iss_hm <- min(iss_hm, as.numeric(n_samp_cap))
+    iss_vr <- min(iss_vr, as.numeric(n_samp_cap))
+  }
+
+  list(
+    iss_hm = iss_hm, iss_vr = iss_vr, mc_cv = mc_cv, pos_prop = pos_prop,
+    p_bar = p_bar, p_sd = p_sd, ci_lo = ci_lo, ci_hi = ci_hi
+  )
+}
+
+#' @noRd
+draw_dm_full_vec_r <- function(n_samp, phat, deff) {
+  out <- numeric(length(phat))
+  pos <- which(phat > 0)
+  if (length(pos) == 0L) return(out)
+  q_pos <- phat[pos] / sum(phat[pos])
+  out[pos] <- draw_dirichlet_multinom_pos(n_samp, q_pos, deff)
+  out
+}
+
 #' @noRd
 draw_dirichlet_multinom_pos <- function(n_fish, q_pos, deff) {
   m <- length(q_pos)
@@ -392,6 +509,158 @@ normalize_alk_borrow <- function(alk_borrow) {
   if (val == "2") val <- "ialk"
   if (val == "4") val <- "pool"
   match.arg(val, c("none", "ialk", "pool"))
+}
+
+#' @noRd
+normalize_conditional <- function(conditional) {
+  if (is.null(conditional) || length(conditional) == 0L) return("none")
+  if (length(conditional) > 1L) conditional <- conditional[[1L]]
+  val <- tolower(trimws(as.character(conditional)))
+  if (val %in% c("false", "0", "no")) val <- "none"
+  match.arg(val, c("none", "caal", "claa", "both"))
+}
+
+#' Estimate Hierarchical Ultimate-Cluster Design Effect for Single-Vessel CAAL Bins
+#' @noRd
+estimate_caal_deff_hierarchy <- function(ages_binned, default_caal_deff = 1.5) {
+  dt <- data.table::copy(ages_binned)
+  bin_meta <- dt[, .(
+    N_BIN = .N,
+    V_CNT = data.table::uniqueN(VESSEL_UID)
+  ), by = .(YEAR, GEAR, LEN_BIN, L_COARSE)]
+  mv_bins <- bin_meta[V_CNT >= 2L & N_BIN >= 2L]
+  if (nrow(mv_bins) == 0L) {
+    return(list(YGC = NULL, YC = NULL, GC = NULL, Y = NULL, global = default_caal_deff))
+  }
+
+  mv <- merge(dt, mv_bins, by = c("YEAR", "GEAR", "LEN_BIN", "L_COARSE"))
+  ves_tot <- mv[, .(VES_SNUM = .N), by = .(YEAR, GEAR, LEN_BIN, L_COARSE, N_BIN, V_CNT, VESSEL_UID)]
+  ves_tot[, W_VES := VES_SNUM / N_BIN]
+
+  ves_age <- mv[, .(N_VA = .N), by = .(YEAR, GEAR, LEN_BIN, VESSEL_UID, AGE_BIN)]
+  ves_age <- merge(ves_age, ves_tot[, .(YEAR, GEAR, LEN_BIN, VESSEL_UID, VES_SNUM)],
+                   by = c("YEAR", "GEAR", "LEN_BIN", "VESSEL_UID"))
+  ves_age[, Q_VES := N_VA / VES_SNUM]
+
+  bin_q <- mv[, .(Q_BIN = .N / N_BIN[1L]), by = .(YEAR, GEAR, LEN_BIN, L_COARSE, N_BIN, V_CNT, AGE_BIN)]
+
+  ves_grid <- ves_tot[, .(VESSEL_UID = VESSEL_UID, W_VES = W_VES), by = .(YEAR, GEAR, LEN_BIN)]
+  full_va  <- merge(ves_grid, bin_q, by = c("YEAR", "GEAR", LEN_BIN = "LEN_BIN"), allow.cartesian = TRUE)
+  full_va  <- merge(full_va, ves_age[, .(YEAR, GEAR, LEN_BIN, VESSEL_UID, AGE_BIN, Q_VES)],
+                    by = c("YEAR", "GEAR", "LEN_BIN", "VESSEL_UID", "AGE_BIN"), all.x = TRUE)
+  full_va[is.na(Q_VES), Q_VES := 0.0]
+
+  v_bet <- full_va[, .(
+    SUM_W2_DIFF2 = sum((W_VES^2) * ((Q_VES - Q_BIN)^2))
+  ), by = .(YEAR, GEAR, LEN_BIN, L_COARSE, N_BIN, V_CNT)]
+  v_srs <- bin_q[, .(
+    SUM_Q_1MQ = sum(Q_BIN * (1.0 - Q_BIN))
+  ), by = .(YEAR, GEAR, LEN_BIN)]
+
+  b_deff <- merge(v_bet, v_srs, by = c("YEAR", "GEAR", "LEN_BIN"))
+  b_deff <- b_deff[SUM_Q_1MQ > 1e-10]
+  if (nrow(b_deff) == 0L) {
+    return(list(YGC = NULL, YC = NULL, GC = NULL, Y = NULL, global = default_caal_deff))
+  }
+
+  b_deff[, V_BETWEEN := (V_CNT / (V_CNT - 1.0)) * SUM_W2_DIFF2]
+  b_deff[, V_SRS := SUM_Q_1MQ / N_BIN]
+  b_deff[, DEFF_B := pmin(50.0, pmax(1.0, V_BETWEEN / V_SRS))]
+
+  list(
+    YGC    = b_deff[, .(DEFF = stats::weighted.mean(DEFF_B, N_BIN)), by = .(YEAR, GEAR, L_COARSE)],
+    YC     = b_deff[, .(DEFF = stats::weighted.mean(DEFF_B, N_BIN)), by = .(YEAR, L_COARSE)],
+    GC     = b_deff[, .(DEFF = stats::weighted.mean(DEFF_B, N_BIN)), by = .(GEAR, L_COARSE)],
+    Y      = b_deff[, .(DEFF = stats::weighted.mean(DEFF_B, N_BIN)), by = .(YEAR)],
+    global = b_deff[, stats::weighted.mean(DEFF_B, N_BIN)]
+  )
+}
+
+#' @noRd
+lookup_caal_deff <- function(meta_dt, caal_hier, default_caal_deff = 1.5) {
+  s <- data.table::copy(meta_dt)
+  s[, c(".dc1", ".dc2", ".dc3", ".dc4") := NA_real_]
+  if ("GEAR" %in% names(s) && !is.null(caal_hier$YGC)) {
+    s[caal_hier$YGC, on = .(YEAR, GEAR, L_COARSE), .dc1 := i.DEFF]
+  }
+  if (!is.null(caal_hier$YC)) s[caal_hier$YC, on = .(YEAR, L_COARSE), .dc2 := i.DEFF]
+  if ("GEAR" %in% names(s) && !is.null(caal_hier$GC)) {
+    s[caal_hier$GC, on = .(GEAR, L_COARSE), .dc3 := i.DEFF]
+  }
+  if (!is.null(caal_hier$Y))  s[caal_hier$Y,  on = .(YEAR),           .dc4 := i.DEFF]
+  glob <- if (!is.null(caal_hier$global) && is.finite(caal_hier$global)) caal_hier$global else default_caal_deff
+  s[, DEFF_CAAL_BORROW := data.table::fcoalesce(.dc1, .dc2, .dc3, .dc4, as.numeric(glob))]
+  s$DEFF_CAAL_BORROW
+}
+
+#' Compute Empirical Conditional Age-at-Length (CAAL) Compositions
+#' @noRd
+compute_caal_compositions <- function(
+  ages,
+  target_bins,
+  SEX,
+  min_age,
+  max_age,
+  min_cond_samp = 1L,
+  alk_bin_fallback_cm = 5L
+) {
+  min_n <- max(1L, as.integer(round(min_cond_samp)))
+  bw    <- max(1L, as.integer(alk_bin_fallback_cm))
+  age_vec <- seq.int(as.integer(min_age), as.integer(max_age))
+
+  ag <- data.table::copy(ages)
+  ag[, LEN_BIN := map_to_len_bins(LENGTH, target_bins)]
+  ag[, L_COARSE := floor(LEN_BIN / bw) * bw]
+
+  caal_hier <- estimate_caal_deff_hierarchy(ag, default_caal_deff = 1.5)
+
+  build_caal_one <- function(dt_in, grp_cols) {
+    meta <- dt_in[, .(
+      NSAMP_BIN   = .N,
+      NHAUL_BIN   = data.table::uniqueN(HAUL_UID),
+      NVESSEL_BIN = data.table::uniqueN(VESSEL_UID),
+      L_COARSE    = L_COARSE[1L]
+    ), by = grp_cols]
+    meta <- meta[NSAMP_BIN >= min_n]
+    if (nrow(meta) == 0L) return(data.table::data.table())
+
+    meta[, DEFF_CAAL_BORROW := lookup_caal_deff(meta, caal_hier, default_caal_deff = 1.5)]
+    meta[, L_COARSE := NULL]
+    data.table::setorderv(meta, grp_cols)
+    meta[, SLICE_ID := .I]
+
+    cnt <- dt_in[, .(N_AGE = .N), by = c(grp_cols, "AGE_BIN")]
+    cnt <- merge(cnt, meta[, c(grp_cols, "SLICE_ID", "NSAMP_BIN"), with = FALSE], by = grp_cols)
+    cnt[, FREQ := N_AGE / NSAMP_BIN]
+
+    grid <- meta[, .(AGE = age_vec), by = c(grp_cols, "SLICE_ID", "NSAMP_BIN", "NHAUL_BIN", "NVESSEL_BIN", "DEFF_CAAL_BORROW")]
+    out <- merge(grid, cnt[, .(SLICE_ID, AGE = AGE_BIN, FREQ)], by = c("SLICE_ID", "AGE"), all.x = TRUE)
+    out[is.na(FREQ), FREQ := 0.0]
+    out[, SLICE_ID := NULL]
+    out[, `:=`(
+      BootESS = NA_real_, BootESS_VR = NA_real_, BootESS_MC_CV = NA_real_,
+      BOOT_POS_PROP = NA_real_, BOOT_MEAN = NA_real_, BOOT_SD = NA_real_,
+      CI_LO = NA_real_, CI_HI = NA_real_
+    )]
+    data.table::setnames(out, "LEN_BIN", "LENGTH")
+    ord_cols <- c(sub("^LEN_BIN$", "LENGTH", grp_cols), "AGE")
+    data.table::setcolorder(
+      out,
+      c(ord_cols, "FREQ", "NSAMP_BIN", "NHAUL_BIN", "NVESSEL_BIN", "DEFF_CAAL_BORROW",
+        "BootESS", "BootESS_VR", "BootESS_MC_CV", "BOOT_POS_PROP",
+        "BOOT_MEAN", "BOOT_SD", "CI_LO", "CI_HI")
+    )
+    data.table::setorderv(out, ord_cols)
+    out
+  }
+
+  grp_s <- if (!SEX) c("YEAR", "LEN_BIN") else c("YEAR", "SEX", "LEN_BIN")
+  grp_g <- if (!SEX) c("YEAR", "GEAR", "LEN_BIN") else c("YEAR", "GEAR", "SEX", "LEN_BIN")
+
+  list(
+    caal_single  = build_caal_one(ag, grp_s),
+    caal_by_gear = build_caal_one(ag, grp_g)
+  )
 }
 
 #' @noRd
@@ -550,6 +819,60 @@ has_c_bootstrap_kernel <- function() {
   FALSE
 }
 
+#' Project CLAA slices in pure-R CSR fallback (exact mirror of `project_claa_slices_c`)
+#' @noRd
+project_claa_slices_r <- function(
+  p_raw_vec, max_raw_len, K_bins, K_ages, use_sex, raw_to_bin, mode_ialk,
+  prob_base = NULL, prob_s1 = NULL, prob_s2 = NULL,
+  G_base = NULL, G_s_list = NULL, pi_age = NULL,
+  sl_out, sl_sex, sl_age, boot_claa, b_col
+) {
+  n_slices <- length(sl_out)
+  if (n_slices == 0L) return(boot_claa)
+  n_sx <- if (use_sex) 3L else 1L
+  jbin_list <- vector("list", n_sx)
+
+  for (sx in seq_len(n_sx)) {
+    p_sl <- if (use_sex) p_raw_vec[((sx - 1L) * max_raw_len + 1L):(sx * max_raw_len)] else p_raw_vec
+    jb <- matrix(0.0, nrow = K_bins, ncol = K_ages)
+    pos_l <- which(p_sl > 0)
+
+    if (!mode_ialk) {
+      pr_mat <- if (!use_sex || sx == 3L) prob_base else if (sx == 1L) prob_s1 else prob_s2
+      for (l in pos_l) {
+        kb <- raw_to_bin[l]
+        jb[kb, ] <- jb[kb, ] + p_sl[l] * pr_mat[l, ]
+      }
+    } else {
+      G_mat <- if (!use_sex || sx == 3L) G_base else G_s_list[[sx]]
+      pi_sl <- if (use_sex) pi_age[((sx - 1L) * K_ages + 1L):(sx * K_ages)] else pi_age
+      if (sum(pi_sl) > 0 && length(pos_l) > 0L) {
+        for (l in pos_l) {
+          g_pi <- G_mat[l, ] * pi_sl
+          den  <- sum(g_pi)
+          if (den > 1e-30) {
+            kb <- raw_to_bin[l]
+            jb[kb, ] <- jb[kb, ] + (p_sl[l] / den) * g_pi
+          }
+        }
+      }
+    }
+    jbin_list[[sx]] <- jb
+  }
+
+  for (s_i in seq_len(n_slices)) {
+    out_idx <- sl_out[s_i]
+    sx_i    <- if (use_sex) sl_sex[s_i] else 1L
+    ag_i    <- sl_age[s_i]
+    col_v   <- jbin_list[[sx_i]][, ag_i]
+    cs      <- sum(col_v)
+    if (cs > 1e-15) {
+      boot_claa[[out_idx]][, b_col] <- col_v / cs
+    }
+  }
+  boot_claa
+}
+
 #' Pure-R CSR single-pass fallback matching `C_run_three_stage_bootstrap` RNG & math
 #' @noRd
 run_bootstrap_csr_r <- function(c_args) {
@@ -577,10 +900,16 @@ run_bootstrap_csr_r <- function(c_args) {
   h_prb      <- c_args[[22L]]
   has_age    <- as.logical(c_args[[23L]])
 
-  boot_y  <- lapply(seq_len(n_years), function(i) matrix(0.0, nrow = n_cells, ncol = B))
-  boot_yg <- lapply(seq_len(n_yg),    function(i) matrix(0.0, nrow = n_cells, ncol = B))
-  boot_ay <- NULL
-  boot_ayg <- NULL
+  boot_y      <- lapply(seq_len(n_years), function(i) matrix(0.0, nrow = n_cells, ncol = B))
+  boot_yg     <- lapply(seq_len(n_yg),    function(i) matrix(0.0, nrow = n_cells, ncol = B))
+  boot_ay     <- NULL
+  boot_ayg    <- NULL
+  boot_caal_s <- NULL
+  boot_caal_g <- NULL
+  boot_claa_s <- NULL
+  boot_claa_g <- NULL
+  do_caal     <- FALSE
+  do_claa     <- FALSE
 
   if (has_age) {
     aa              <- c_args[[24L]]
@@ -630,6 +959,59 @@ run_bootstrap_csr_r <- function(c_args) {
     boot_ay  <- lapply(seq_len(n_af_years), function(i) matrix(0.0, nrow = n_age_cells, ncol = B))
     boot_ayg <- lapply(seq_len(n_af_yg),    function(i) matrix(0.0, nrow = n_age_cells, ncol = B))
     need_pool_boot <- alk_borrow_code > 0L && n_borrow_years > 0L
+
+    if (length(aa) >= 79L) {
+      do_caal           <- as.logical(aa[[43L]])
+      do_claa           <- as.logical(aa[[44L]])
+      K_bins            <- aa[[45L]]
+      raw_to_bin        <- aa[[46L]] + 1L
+
+      n_caal_s          <- aa[[47L]]
+      spec_caal_s_start <- aa[[48L]] + 1L
+      spec_caal_s_count <- aa[[49L]]
+      caal_s_mv_out     <- aa[[50L]] + 1L
+      caal_s_mv_sex     <- aa[[51L]] + 1L
+      caal_s_mv_bin     <- aa[[52L]] + 1L
+      caal_s_v1_out     <- aa[[53L]] + 1L
+      caal_s_v1_nsamp   <- aa[[54L]]
+      caal_s_v1_deff    <- aa[[55L]]
+      caal_s_v1_phat    <- aa[[56L]]
+
+      n_caal_g          <- aa[[57L]]
+      spec_caal_g_start <- aa[[58L]] + 1L
+      spec_caal_g_count <- aa[[59L]]
+      caal_g_mv_out     <- aa[[60L]] + 1L
+      caal_g_mv_gear    <- aa[[61L]] + 1L
+      caal_g_mv_sex     <- aa[[62L]] + 1L
+      caal_g_mv_bin     <- aa[[63L]] + 1L
+      caal_g_v1_out     <- aa[[64L]] + 1L
+      caal_g_v1_nsamp   <- aa[[65L]]
+      caal_g_v1_deff    <- aa[[66L]]
+      caal_g_v1_phat    <- aa[[67L]]
+
+      n_claa_s          <- aa[[68L]]
+      afy_claa_s_start  <- aa[[69L]] + 1L
+      afy_claa_s_count  <- aa[[70L]]
+      claa_s_out        <- aa[[71L]] + 1L
+      claa_s_sex        <- aa[[72L]] + 1L
+      claa_s_age        <- aa[[73L]] + 1L
+
+      n_claa_g          <- aa[[74L]]
+      afg_claa_g_start  <- aa[[75L]] + 1L
+      afg_claa_g_count  <- aa[[76L]]
+      claa_g_out        <- aa[[77L]] + 1L
+      claa_g_sex        <- aa[[78L]] + 1L
+      claa_g_age        <- aa[[79L]] + 1L
+
+      if (do_caal) {
+        boot_caal_s <- lapply(seq_len(n_caal_s), function(i) matrix(-1.0, nrow = K_ages, ncol = B))
+        boot_caal_g <- lapply(seq_len(n_caal_g), function(i) matrix(-1.0, nrow = K_ages, ncol = B))
+      }
+      if (do_claa) {
+        boot_claa_s <- lapply(seq_len(n_claa_s), function(i) matrix(-1.0, nrow = K_bins, ncol = B))
+        boot_claa_g <- lapply(seq_len(n_claa_g), function(i) matrix(-1.0, nrow = K_bins, ncol = B))
+      }
+    }
   }
 
   for (b in seq_len(B)) {
@@ -798,7 +1180,8 @@ run_bootstrap_csr_r <- function(c_args) {
 
       for (sy in seq_len(n_spec_years)) {
         is_ann <- spec_is_annual[sy]
-        if (!is_ann && !need_pool_boot) next
+        has_caal_sy <- do_caal && ((spec_caal_s_count[sy] > 0L) || (spec_caal_g_count[sy] > 0L))
+        if (!is_ann && !need_pool_boot && !has_caal_sy) next
 
         cnt_y  <- matrix(0.0, nrow = max_raw_len, ncol = K_ages)
         cnt_yg <- lapply(1:3, function(i) matrix(0.0, nrow = max_raw_len, ncol = K_ages))
@@ -849,6 +1232,58 @@ run_bootstrap_csr_r <- function(c_args) {
           }
         }
 
+        if (has_caal_sy) {
+          bin_sum_mat <- function(m_raw) {
+            out_m <- matrix(0.0, nrow = K_bins, ncol = K_ages)
+            rs_m <- rowsum(m_raw, raw_to_bin, reorder = TRUE)
+            out_m[as.integer(rownames(rs_m)), ] <- rs_m
+            out_m
+          }
+          cb_y <- bin_sum_mat(cnt_y)
+          cb_g <- lapply(1:3, function(gi) bin_sum_mat(cnt_yg[[gi]]))
+          if (use_sex) {
+            cb_ys  <- lapply(1:2, function(si) bin_sum_mat(cnt_ys[[si]]))
+            cb_ygs <- lapply(1:3, function(gi) lapply(1:2, function(si) bin_sum_mat(cnt_ygs[[gi]][[si]])))
+          }
+
+          if (spec_caal_s_count[sy] > 0L) {
+            cs_rng <- spec_caal_s_start[sy]:(spec_caal_s_start[sy] + spec_caal_s_count[sy] - 1L)
+            for (idx in cs_rng) {
+              out_i <- caal_s_mv_out[idx]
+              sx_i  <- caal_s_mv_sex[idx]
+              kb_i  <- caal_s_mv_bin[idx]
+              v_row <- if (!use_sex || sx_i <= 0L) {
+                cb_y[kb_i, ]
+              } else if (sx_i <= 2L) {
+                cb_ys[[sx_i]][kb_i, ]
+              } else {
+                pmax(0.0, cb_y[kb_i, ] - cb_ys[[1L]][kb_i, ] - cb_ys[[2L]][kb_i, ])
+              }
+              rs <- sum(v_row)
+              if (rs > 0) boot_caal_s[[out_i]][, b] <- v_row / rs
+            }
+          }
+
+          if (spec_caal_g_count[sy] > 0L) {
+            cg_rng <- spec_caal_g_start[sy]:(spec_caal_g_start[sy] + spec_caal_g_count[sy] - 1L)
+            for (idx in cg_rng) {
+              out_i <- caal_g_mv_out[idx]
+              gr_i  <- caal_g_mv_gear[idx]
+              sx_i  <- caal_g_mv_sex[idx]
+              kb_i  <- caal_g_mv_bin[idx]
+              v_row <- if (!use_sex || sx_i <= 0L) {
+                cb_g[[gr_i]][kb_i, ]
+              } else if (sx_i <= 2L) {
+                cb_ygs[[gr_i]][[sx_i]][kb_i, ]
+              } else {
+                pmax(0.0, cb_g[[gr_i]][kb_i, ] - cb_ygs[[gr_i]][[1L]][kb_i, ] - cb_ygs[[gr_i]][[2L]][kb_i, ])
+              }
+              rs <- sum(v_row)
+              if (rs > 0) boot_caal_g[[out_i]][, b] <- v_row / rs
+            }
+          }
+        }
+
         if (need_pool_boot) {
           pool_cnt_all <- pool_cnt_all + cnt_y
           for (g_i in 1:3) pool_cnt_g[[g_i]] <- pool_cnt_g[[g_i]] + cnt_yg[[g_i]]
@@ -878,10 +1313,21 @@ run_bootstrap_csr_r <- function(c_args) {
 
         if (!use_sex) {
           boot_ay[[af_yi]][, b] <- project_forward_alk_vec(y_raw_mat[, yi_lf], max_raw_len, FALSE, prob_y)
+          prob_ys1 <- NULL; prob_ys2 <- NULL
         } else {
           prob_ys1 <- norm_alk_with_fallback(cnt_ys[[1L]], prob_y)
           prob_ys2 <- norm_alk_with_fallback(cnt_ys[[2L]], prob_y)
           boot_ay[[af_yi]][, b] <- project_forward_alk_vec(y_raw_mat[, yi_lf], max_raw_len, TRUE, prob_y, prob_ys1, prob_ys2)
+        }
+
+        if (do_claa && afy_claa_s_count[af_yi] > 0L) {
+          st_rng <- afy_claa_s_start[af_yi]:(afy_claa_s_start[af_yi] + afy_claa_s_count[af_yi] - 1L)
+          boot_claa_s <- project_claa_slices_r(
+            y_raw_mat[, yi_lf], max_raw_len, K_bins, K_ages, use_sex, raw_to_bin, FALSE,
+            prob_base = prob_y, prob_s1 = prob_ys1, prob_s2 = prob_ys2,
+            sl_out = claa_s_out[st_rng], sl_sex = claa_s_sex[st_rng], sl_age = claa_s_age[st_rng],
+            boot_claa = boot_claa_s, b_col = b
+          )
         }
 
         afg_cnt <- spec_afg_count[sy]
@@ -897,6 +1343,7 @@ run_bootstrap_csr_r <- function(c_args) {
             pg_base <- if (alk_by_gear) norm_alk_with_fallback(cnt_yg[[g_id]], prob_y) else prob_y
             if (!use_sex) {
               boot_ayg[[out_gi]][, b] <- project_forward_alk_vec(yg_raw_mat[, lf_gi], max_raw_len, FALSE, pg_base)
+              pg1 <- NULL; pg2 <- NULL
             } else {
               if (alk_by_gear) {
                 fb1 <- norm_alk_with_fallback(cnt_yg[[g_id]], prob_ys1)
@@ -908,6 +1355,15 @@ run_bootstrap_csr_r <- function(c_args) {
                 pg2 <- prob_ys2
               }
               boot_ayg[[out_gi]][, b] <- project_forward_alk_vec(yg_raw_mat[, lf_gi], max_raw_len, TRUE, pg_base, pg1, pg2)
+            }
+            if (do_claa && afg_claa_g_count[out_gi] > 0L) {
+              stg_rng <- afg_claa_g_start[out_gi]:(afg_claa_g_start[out_gi] + afg_claa_g_count[out_gi] - 1L)
+              boot_claa_g <- project_claa_slices_r(
+                yg_raw_mat[, lf_gi], max_raw_len, K_bins, K_ages, use_sex, raw_to_bin, FALSE,
+                prob_base = pg_base, prob_s1 = pg1, prob_s2 = pg2,
+                sl_out = claa_g_out[stg_rng], sl_sex = claa_g_sex[stg_rng], sl_age = claa_g_age[stg_rng],
+                boot_claa = boot_claa_g, b_col = b
+              )
             }
           }
         }
@@ -936,6 +1392,15 @@ run_bootstrap_csr_r <- function(c_args) {
                 y_raw_mat[, yi_lf], max_raw_len, use_sex, p_pool_all,
                 if (use_sex) p_pool_s1 else NULL, if (use_sex) p_pool_s2 else NULL
               )
+              if (do_claa && afy_claa_s_count[af_yi] > 0L) {
+                st_rng <- afy_claa_s_start[af_yi]:(afy_claa_s_start[af_yi] + afy_claa_s_count[af_yi] - 1L)
+                boot_claa_s <- project_claa_slices_r(
+                  y_raw_mat[, yi_lf], max_raw_len, K_bins, K_ages, use_sex, raw_to_bin, FALSE,
+                  prob_base = p_pool_all, prob_s1 = if (use_sex) p_pool_s1 else NULL, prob_s2 = if (use_sex) p_pool_s2 else NULL,
+                  sl_out = claa_s_out[st_rng], sl_sex = claa_s_sex[st_rng], sl_age = claa_s_age[st_rng],
+                  boot_claa = boot_claa_s, b_col = b
+                )
+              }
             }
           }
           if (n_bor_afg > 0L) {
@@ -947,6 +1412,7 @@ run_bootstrap_csr_r <- function(c_args) {
               pg_base <- if (alk_by_gear) norm_alk_with_fallback(pool_cnt_g[[g_id]], p_pool_all) else p_pool_all
               if (!use_sex) {
                 boot_ayg[[out_gi]][, b] <- project_forward_alk_vec(yg_raw_mat[, lf_gi], max_raw_len, FALSE, pg_base)
+                pg1 <- NULL; pg2 <- NULL
               } else {
                 if (alk_by_gear) {
                   fb1 <- norm_alk_with_fallback(pool_cnt_g[[g_id]], p_pool_s1)
@@ -958,6 +1424,15 @@ run_bootstrap_csr_r <- function(c_args) {
                   pg2 <- p_pool_s2
                 }
                 boot_ayg[[out_gi]][, b] <- project_forward_alk_vec(yg_raw_mat[, lf_gi], max_raw_len, TRUE, pg_base, pg1, pg2)
+              }
+              if (do_claa && afg_claa_g_count[out_gi] > 0L) {
+                stg_rng <- afg_claa_g_start[out_gi]:(afg_claa_g_start[out_gi] + afg_claa_g_count[out_gi] - 1L)
+                boot_claa_g <- project_claa_slices_r(
+                  yg_raw_mat[, lf_gi], max_raw_len, K_bins, K_ages, use_sex, raw_to_bin, FALSE,
+                  prob_base = pg_base, prob_s1 = pg1, prob_s2 = pg2,
+                  sl_out = claa_g_out[stg_rng], sl_sex = claa_g_sex[stg_rng], sl_age = claa_g_age[stg_rng],
+                  boot_claa = boot_claa_g, b_col = b
+                )
               }
             }
           }
@@ -974,10 +1449,20 @@ run_bootstrap_csr_r <- function(c_args) {
             af_yi <- bor_af_yi[bi]
             yi_lf <- bor_lf_yi[bi]
             if (yi_lf > 0L && af_yi > 0L) {
-              boot_ay[[af_yi]][, b] <- deconvolve_ialk_vec(
+              out_pi_y <- deconvolve_ialk_vec(
                 y_raw_mat[, yi_lf], max_raw_len, use_sex, G_all_b, G_s_b,
                 max_iter = ialk_max_iter, tol = ialk_tol
               )
+              boot_ay[[af_yi]][, b] <- out_pi_y
+              if (do_claa && afy_claa_s_count[af_yi] > 0L) {
+                st_rng <- afy_claa_s_start[af_yi]:(afy_claa_s_start[af_yi] + afy_claa_s_count[af_yi] - 1L)
+                boot_claa_s <- project_claa_slices_r(
+                  y_raw_mat[, yi_lf], max_raw_len, K_bins, K_ages, use_sex, raw_to_bin, TRUE,
+                  G_base = G_all_b, G_s_list = G_s_b, pi_age = out_pi_y,
+                  sl_out = claa_s_out[st_rng], sl_sex = claa_s_sex[st_rng], sl_age = claa_s_age[st_rng],
+                  boot_claa = boot_claa_s, b_col = b
+                )
+              }
             }
           }
           if (n_bor_afg > 0L) {
@@ -995,18 +1480,41 @@ run_bootstrap_csr_r <- function(c_args) {
                   )
                 } else G_s_b
               } else NULL
-              boot_ayg[[out_gi]][, b] <- deconvolve_ialk_vec(
+              out_pi_g <- deconvolve_ialk_vec(
                 yg_raw_mat[, lf_gi], max_raw_len, use_sex, Gg_b, Ggs_b,
                 max_iter = ialk_max_iter, tol = ialk_tol
               )
+              boot_ayg[[out_gi]][, b] <- out_pi_g
+              if (do_claa && afg_claa_g_count[out_gi] > 0L) {
+                stg_rng <- afg_claa_g_start[out_gi]:(afg_claa_g_start[out_gi] + afg_claa_g_count[out_gi] - 1L)
+                boot_claa_g <- project_claa_slices_r(
+                  yg_raw_mat[, lf_gi], max_raw_len, K_bins, K_ages, use_sex, raw_to_bin, TRUE,
+                  G_base = Gg_b, G_s_list = Ggs_b, pi_age = out_pi_g,
+                  sl_out = claa_g_out[stg_rng], sl_sex = claa_g_sex[stg_rng], sl_age = claa_g_age[stg_rng],
+                  boot_claa = boot_claa_g, b_col = b
+                )
+              }
             }
           }
+        }
+      }
+
+      if (do_caal) {
+        for (k in seq_along(caal_s_v1_out)) {
+          out_i <- caal_s_v1_out[k]
+          ph <- caal_s_v1_phat[((k - 1L) * K_ages + 1L):(k * K_ages)]
+          boot_caal_s[[out_i]][, b] <- draw_dm_full_vec_r(caal_s_v1_nsamp[k], ph, caal_s_v1_deff[k])
+        }
+        for (k in seq_along(caal_g_v1_out)) {
+          out_i <- caal_g_v1_out[k]
+          ph <- caal_g_v1_phat[((k - 1L) * K_ages + 1L):(k * K_ages)]
+          boot_caal_g[[out_i]][, b] <- draw_dm_full_vec_r(caal_g_v1_nsamp[k], ph, caal_g_v1_deff[k])
         }
       }
     }
   }
 
-  list(boot_y, boot_yg, boot_ay, boot_ayg)
+  list(boot_y, boot_yg, boot_ay, boot_ayg, boot_caal_s, boot_caal_g, boot_claa_s, boot_claa_g)
 }
 
 #' @noRd
@@ -1030,6 +1538,11 @@ run_three_stage_bootstrap <- function(
   ialk_smooth_sd = 1.5,
   ialk_max_iter = 200L,
   ialk_tol = 1e-7,
+  conditional = "none",
+  CAAL1 = NULL,
+  CAAL1.1 = NULL,
+  CLAA1 = NULL,
+  CLAA1.1 = NULL,
   boot_n = 500L,
   boot_seed = NULL,
   default_deff = 3.0
@@ -1054,7 +1567,11 @@ run_three_stage_bootstrap <- function(
   }
 
   alk_borrow_mode <- normalize_alk_borrow(alk_borrow)
-  has_age_boot <- isTRUE(AGE) && !is.null(ages) && nrow(ages) > 0L && !is.null(AF1) && nrow(AF1) > 0L
+  cond_mode <- normalize_conditional(conditional)
+  do_caal <- cond_mode %in% c("caal", "both") && !is.null(CAAL1) && nrow(CAAL1) > 0L
+  do_claa <- cond_mode %in% c("claa", "both") && !is.null(CLAA1) && nrow(CLAA1) > 0L
+  has_af  <- !is.null(AF1) && nrow(AF1) > 0L
+  has_age_boot <- isTRUE(AGE) && !is.null(ages) && nrow(ages) > 0L && (has_af || do_caal || do_claa)
 
   max_raw_len <- as.integer(ceiling(max(c(yk$LENGTH, if (!is.null(ages) && nrow(ages) > 0L) ages$LENGTH else 1))))
   if (has_age_boot) {
@@ -1147,17 +1664,22 @@ run_three_stage_bootstrap <- function(
     )]
     ages_idx_dt <- ages_idx_dt[!is.na(AGE_INT) & !is.na(SEX_INT) & !is.na(GEAR_ID)]
 
-    af_years <- sort(unique(AF1$YEAR))
-    annual_af_years <- if ("ALK_METHOD" %in% names(AF1)) {
+    af_years <- if (has_af) sort(unique(AF1$YEAR)) else integer(0)
+    annual_af_years <- if (has_af && "ALK_METHOD" %in% names(AF1)) {
       sort(unique(AF1[ALK_METHOD == "annual", YEAR]))
     } else {
       af_years
     }
     borrow_af_years <- setdiff(af_years, annual_af_years)
 
-    af_yg_meta <- unique(AF1.1[, .(YEAR, GEAR)])
-    data.table::setorder(af_yg_meta, YEAR, GEAR)
-    af_yg_keys <- paste(af_yg_meta$YEAR, af_yg_meta$GEAR, sep = "_")
+    if (!is.null(AF1.1) && nrow(AF1.1) > 0L) {
+      af_yg_meta <- unique(AF1.1[, .(YEAR, GEAR)])
+      data.table::setorder(af_yg_meta, YEAR, GEAR)
+      af_yg_keys <- paste(af_yg_meta$YEAR, af_yg_meta$GEAR, sep = "_")
+    } else {
+      af_yg_meta <- data.table::data.table(YEAR = integer(0), GEAR = character(0))
+      af_yg_keys <- character(0)
+    }
 
     ao_dt <- ages_idx_dt[, .(CNT = .N), by = .(YEAR, GEAR_ID, VESSEL_UID, HAUL_UID, LEN_INT, SEX_INT, AGE_INT)]
     data.table::setorder(ao_dt, YEAR, GEAR_ID, VESSEL_UID, HAUL_UID, LEN_INT, SEX_INT, AGE_INT)
@@ -1239,6 +1761,166 @@ run_three_stage_bootstrap <- function(
       afg_bor_lf_gi   <- integer(0)
     }
 
+    # Optional CAAL & CLAA slice metadata for C & R bootstrap kernels
+    raw_to_bin_0 <- as.integer(match(map_to_len_bins(seq_len(max_raw_len), target_bins), target_bins) - 1L)
+
+    caal_s_meta <- NULL
+    caal_g_meta <- NULL
+    n_caal_s <- 0L
+    spec_caal_s_start <- integer(n_spec_years)
+    spec_caal_s_count <- integer(n_spec_years)
+    caal_s_mv_out <- integer(0); caal_s_mv_sex <- integer(0); caal_s_mv_bin <- integer(0)
+    caal_s_v1_out <- integer(0); caal_s_v1_nsamp <- integer(0)
+    caal_s_v1_deff <- numeric(0); caal_s_v1_phat <- numeric(0)
+
+    n_caal_g <- 0L
+    spec_caal_g_start <- integer(n_spec_years)
+    spec_caal_g_count <- integer(n_spec_years)
+    caal_g_mv_out <- integer(0); caal_g_mv_gear <- integer(0); caal_g_mv_sex <- integer(0); caal_g_mv_bin <- integer(0)
+    caal_g_v1_out <- integer(0); caal_g_v1_nsamp <- integer(0)
+    caal_g_v1_deff <- numeric(0); caal_g_v1_phat <- numeric(0)
+
+    if (do_caal) {
+      caal_key_s <- if (!use_sex) c("YEAR", "LENGTH") else c("YEAR", "SEX", "LENGTH")
+      caal_s_meta <- unique(CAAL1[, c(caal_key_s, "NSAMP_BIN", "NVESSEL_BIN", "DEFF_CAAL_BORROW"), with = FALSE])
+      data.table::setorderv(caal_s_meta, caal_key_s)
+      caal_s_meta[, `:=`(
+        OUT_IDX = .I - 1L,
+        SY_POS  = match(YEAR, spec_years),
+        SEX_0   = if (!use_sex) -1L else as.integer(match(SEX, sexs) - 1L),
+        BIN_0   = as.integer(bin_map[as.character(LENGTH)] - 1L)
+      )]
+      n_caal_s <- nrow(caal_s_meta)
+
+      mv_s <- caal_s_meta[NVESSEL_BIN >= 2L & !is.na(SY_POS)]
+      data.table::setorder(mv_s, SY_POS, OUT_IDX)
+      if (nrow(mv_s) > 0L) {
+        caal_s_mv_out <- as.integer(mv_s$OUT_IDX)
+        caal_s_mv_sex <- as.integer(mv_s$SEX_0)
+        caal_s_mv_bin <- as.integer(mv_s$BIN_0)
+        cnt_cs <- tabulate(mv_s$SY_POS, nbins = n_spec_years)
+        spec_caal_s_count <- as.integer(cnt_cs)
+        spec_caal_s_start <- as.integer(c(0L, cumsum(cnt_cs))[seq_len(n_spec_years)])
+      }
+
+      v1_s <- caal_s_meta[NVESSEL_BIN < 2L]
+      data.table::setorder(v1_s, OUT_IDX)
+      if (nrow(v1_s) > 0L) {
+        caal_s_v1_out   <- as.integer(v1_s$OUT_IDX)
+        caal_s_v1_nsamp <- as.integer(v1_s$NSAMP_BIN)
+        caal_s_v1_deff  <- as.double(v1_s$DEFF_CAAL_BORROW)
+        v1_s_join <- merge(
+          v1_s[, c(caal_key_s, "OUT_IDX"), with = FALSE],
+          CAAL1[, c(caal_key_s, "AGE", "FREQ"), with = FALSE],
+          by = caal_key_s, sort = FALSE
+        )
+        data.table::setorder(v1_s_join, OUT_IDX, AGE)
+        caal_s_v1_phat <- as.double(v1_s_join$FREQ)
+      }
+
+      if (!is.null(CAAL1.1) && nrow(CAAL1.1) > 0L) {
+        caal_key_g <- if (!use_sex) c("YEAR", "GEAR", "LENGTH") else c("YEAR", "GEAR", "SEX", "LENGTH")
+        caal_g_meta <- unique(CAAL1.1[, c(caal_key_g, "NSAMP_BIN", "NVESSEL_BIN", "DEFF_CAAL_BORROW"), with = FALSE])
+        data.table::setorderv(caal_g_meta, caal_key_g)
+        caal_g_meta[, `:=`(
+          OUT_IDX = .I - 1L,
+          SY_POS  = match(YEAR, spec_years),
+          GEAR_0  = as.integer(match(GEAR, gear_levels) - 1L),
+          SEX_0   = if (!use_sex) -1L else as.integer(match(SEX, sexs) - 1L),
+          BIN_0   = as.integer(bin_map[as.character(LENGTH)] - 1L)
+        )]
+        n_caal_g <- nrow(caal_g_meta)
+
+        mv_g <- caal_g_meta[NVESSEL_BIN >= 2L & !is.na(SY_POS)]
+        data.table::setorder(mv_g, SY_POS, OUT_IDX)
+        if (nrow(mv_g) > 0L) {
+          caal_g_mv_out  <- as.integer(mv_g$OUT_IDX)
+          caal_g_mv_gear <- as.integer(mv_g$GEAR_0)
+          caal_g_mv_sex  <- as.integer(mv_g$SEX_0)
+          caal_g_mv_bin  <- as.integer(mv_g$BIN_0)
+          cnt_cg <- tabulate(mv_g$SY_POS, nbins = n_spec_years)
+          spec_caal_g_count <- as.integer(cnt_cg)
+          spec_caal_g_start <- as.integer(c(0L, cumsum(cnt_cg))[seq_len(n_spec_years)])
+        }
+
+        v1_g <- caal_g_meta[NVESSEL_BIN < 2L]
+        data.table::setorder(v1_g, OUT_IDX)
+        if (nrow(v1_g) > 0L) {
+          caal_g_v1_out   <- as.integer(v1_g$OUT_IDX)
+          caal_g_v1_nsamp <- as.integer(v1_g$NSAMP_BIN)
+          caal_g_v1_deff  <- as.double(v1_g$DEFF_CAAL_BORROW)
+          v1_g_join <- merge(
+            v1_g[, c(caal_key_g, "OUT_IDX"), with = FALSE],
+            CAAL1.1[, c(caal_key_g, "AGE", "FREQ"), with = FALSE],
+            by = caal_key_g, sort = FALSE
+          )
+          data.table::setorder(v1_g_join, OUT_IDX, AGE)
+          caal_g_v1_phat <- as.double(v1_g_join$FREQ)
+        }
+      }
+    }
+
+    claa_s_meta <- NULL
+    claa_g_meta <- NULL
+    n_claa_s <- 0L
+    afy_claa_s_start <- integer(length(af_years))
+    afy_claa_s_count <- integer(length(af_years))
+    claa_s_out <- integer(0); claa_s_sex <- integer(0); claa_s_age <- integer(0)
+
+    n_claa_g <- 0L
+    afg_claa_g_start <- integer(nrow(af_yg_meta))
+    afg_claa_g_count <- integer(nrow(af_yg_meta))
+    claa_g_out <- integer(0); claa_g_sex <- integer(0); claa_g_age <- integer(0)
+
+    if (do_claa && length(af_years) > 0L) {
+      claa_key_s <- if (!use_sex) c("YEAR", "AGE") else c("YEAR", "SEX", "AGE")
+      claa_s_meta <- unique(CLAA1[, c(claa_key_s, "NSAMP_AGE_CLASS"), with = FALSE])
+      data.table::setorderv(claa_s_meta, claa_key_s)
+      claa_s_meta[, `:=`(
+        OUT_IDX = .I - 1L,
+        AFY_POS = match(YEAR, af_years),
+        SEX_0   = if (!use_sex) -1L else as.integer(match(SEX, sexs) - 1L),
+        AGE_0   = as.integer(match(AGE, age_vec) - 1L)
+      )]
+      n_claa_s <- nrow(claa_s_meta)
+      ls_ok <- claa_s_meta[!is.na(AFY_POS)]
+      data.table::setorder(ls_ok, AFY_POS, OUT_IDX)
+      if (nrow(ls_ok) > 0L) {
+        claa_s_out <- as.integer(ls_ok$OUT_IDX)
+        claa_s_sex <- as.integer(ls_ok$SEX_0)
+        claa_s_age <- as.integer(ls_ok$AGE_0)
+        cnt_ls <- tabulate(ls_ok$AFY_POS, nbins = length(af_years))
+        afy_claa_s_count <- as.integer(cnt_ls)
+        afy_claa_s_start <- as.integer(c(0L, cumsum(cnt_ls))[seq_along(af_years)])
+      }
+
+      if (!is.null(CLAA1.1) && nrow(CLAA1.1) > 0L && nrow(af_yg_meta) > 0L) {
+        claa_key_g <- if (!use_sex) c("YEAR", "GEAR", "AGE") else c("YEAR", "GEAR", "SEX", "AGE")
+        claa_g_meta <- unique(CLAA1.1[, c(claa_key_g, "NSAMP_AGE_CLASS"), with = FALSE])
+        data.table::setorderv(claa_g_meta, claa_key_g)
+        af_yg_idx_dt <- data.table::copy(af_yg_meta)
+        af_yg_idx_dt[, AFG_POS := .I]
+        claa_g_meta[, `:=`(
+          OUT_IDX = .I - 1L,
+          SEX_0   = if (!use_sex) -1L else as.integer(match(SEX, sexs) - 1L),
+          AGE_0   = as.integer(match(AGE, age_vec) - 1L)
+        )]
+        claa_g_meta <- merge(claa_g_meta, af_yg_idx_dt, by = c("YEAR", "GEAR"), all.x = TRUE, sort = FALSE)
+        data.table::setorder(claa_g_meta, OUT_IDX)
+        n_claa_g <- nrow(claa_g_meta)
+        lg_ok <- claa_g_meta[!is.na(AFG_POS)]
+        data.table::setorder(lg_ok, AFG_POS, OUT_IDX)
+        if (nrow(lg_ok) > 0L) {
+          claa_g_out <- as.integer(lg_ok$OUT_IDX)
+          claa_g_sex <- as.integer(lg_ok$SEX_0)
+          claa_g_age <- as.integer(lg_ok$AGE_0)
+          cnt_lg <- tabulate(lg_ok$AFG_POS, nbins = nrow(af_yg_meta))
+          afg_claa_g_count <- as.integer(cnt_lg)
+          afg_claa_g_start <- as.integer(c(0L, cumsum(cnt_lg))[seq_len(nrow(af_yg_meta))])
+        }
+      }
+    }
+
     age_args <- list(
       as.integer(max_raw_len),
       as.integer(n_raw_cells),
@@ -1281,7 +1963,44 @@ run_three_stage_bootstrap <- function(
       as.integer(length(afg_bor_out_idx)),
       as.integer(afg_bor_out_idx),
       as.integer(afg_bor_gear_id),
-      as.integer(afg_bor_lf_gi)
+      as.integer(afg_bor_lf_gi),
+      as.integer(do_caal),
+      as.integer(do_claa),
+      as.integer(K_bins),
+      raw_to_bin_0,
+      as.integer(n_caal_s),
+      as.integer(spec_caal_s_start),
+      as.integer(spec_caal_s_count),
+      as.integer(caal_s_mv_out),
+      as.integer(caal_s_mv_sex),
+      as.integer(caal_s_mv_bin),
+      as.integer(caal_s_v1_out),
+      as.integer(caal_s_v1_nsamp),
+      as.double(caal_s_v1_deff),
+      as.double(caal_s_v1_phat),
+      as.integer(n_caal_g),
+      as.integer(spec_caal_g_start),
+      as.integer(spec_caal_g_count),
+      as.integer(caal_g_mv_out),
+      as.integer(caal_g_mv_gear),
+      as.integer(caal_g_mv_sex),
+      as.integer(caal_g_mv_bin),
+      as.integer(caal_g_v1_out),
+      as.integer(caal_g_v1_nsamp),
+      as.double(caal_g_v1_deff),
+      as.double(caal_g_v1_phat),
+      as.integer(n_claa_s),
+      as.integer(afy_claa_s_start),
+      as.integer(afy_claa_s_count),
+      as.integer(claa_s_out),
+      as.integer(claa_s_sex),
+      as.integer(claa_s_age),
+      as.integer(n_claa_g),
+      as.integer(afg_claa_g_start),
+      as.integer(afg_claa_g_count),
+      as.integer(claa_g_out),
+      as.integer(claa_g_sex),
+      as.integer(claa_g_age)
     )
   }
 
@@ -1325,10 +2044,6 @@ run_three_stage_bootstrap <- function(
 
   boot_y  <- res_boot[[1L]]
   boot_yg <- res_boot[[2L]]
-  if (has_age_boot) {
-    boot_ay  <- stats::setNames(res_boot[[3L]], as.character(af_years))
-    boot_ayg <- stats::setNames(res_boot[[4L]], af_yg_keys)
-  }
 
   ## --- Populate BootESS, BootESS_VR, BootESS_MC_CV & Bin-Level Envelopes ---
   n_tbins     <- length(target_bins)
@@ -1407,72 +2122,159 @@ run_three_stage_bootstrap <- function(
   )]
 
   if (has_age_boot) {
-    ay_names     <- names(boot_ay)
-    iss_ay_rows  <- vector("list", length(ay_names))
-    cell_ay_rows <- vector("list", length(ay_names))
-    for (ai in seq_along(ay_names)) {
-      yr_c  <- ay_names[ai]
-      yr    <- as.integer(yr_c)
-      p_hat <- AF1[YEAR == yr]$FREQ
-      iss   <- calc_iss_from_replicates(p_hat, boot_ay[[yr_c]])
-      iss_ay_rows[[ai]] <- data.table::data.table(
-        YEAR = yr, BootESS_AGE = iss$iss_hm, BootESS_AGE_VR = iss$iss_vr, BootESS_MC_CV = iss$mc_cv
-      )
-      if (!use_sex) {
-        cell_ay_rows[[ai]] <- data.table::data.table(
-          YEAR = yr, AGE = age_vec,
-          BOOT_MEAN = iss$p_bar, BOOT_SD = iss$p_sd, CI_LO = iss$ci_lo, CI_HI = iss$ci_hi
+    if (length(af_years) > 0L) {
+      boot_ay    <- stats::setNames(res_boot[[3L]], as.character(af_years))
+      ay_names   <- names(boot_ay)
+      iss_ay_rows  <- vector("list", length(ay_names))
+      cell_ay_rows <- vector("list", length(ay_names))
+      for (ai in seq_along(ay_names)) {
+        yr_c  <- ay_names[ai]
+        yr    <- as.integer(yr_c)
+        p_hat <- AF1[YEAR == yr]$FREQ
+        iss   <- calc_iss_from_replicates(p_hat, boot_ay[[yr_c]])
+        iss_ay_rows[[ai]] <- data.table::data.table(
+          YEAR = yr, BootESS_AGE = iss$iss_hm, BootESS_AGE_VR = iss$iss_vr, BootESS_MC_CV = iss$mc_cv
         )
-      } else {
-        cell_ay_rows[[ai]] <- data.table::data.table(
-          YEAR = yr, SEX = rep(sexs, each = K_ages), AGE = rep(age_vec, times = 3L),
-          BOOT_MEAN = iss$p_bar, BOOT_SD = iss$p_sd, CI_LO = iss$ci_lo, CI_HI = iss$ci_hi
-        )
+        if (!use_sex) {
+          cell_ay_rows[[ai]] <- data.table::data.table(
+            YEAR = yr, AGE = age_vec,
+            BOOT_MEAN = iss$p_bar, BOOT_SD = iss$p_sd, CI_LO = iss$ci_lo, CI_HI = iss$ci_hi
+          )
+        } else {
+          cell_ay_rows[[ai]] <- data.table::data.table(
+            YEAR = yr, SEX = rep(sexs, each = K_ages), AGE = rep(age_vec, times = 3L),
+            BOOT_MEAN = iss$p_bar, BOOT_SD = iss$p_sd, CI_LO = iss$ci_lo, CI_HI = iss$ci_hi
+          )
+        }
       }
+      iss_ay_dt  <- data.table::rbindlist(iss_ay_rows)
+      cell_ay_dt <- data.table::rbindlist(cell_ay_rows)
+      AF1[iss_ay_dt, on = "YEAR", `:=`(
+        BootESS = i.BootESS_AGE, BootESS_VR = i.BootESS_AGE_VR, BootESS_MC_CV = i.BootESS_MC_CV
+      )]
+      af_key_y <- if (!use_sex) c("YEAR", "AGE") else c("YEAR", "SEX", "AGE")
+      AF1[cell_ay_dt, on = af_key_y, `:=`(
+        BOOT_MEAN = i.BOOT_MEAN, BOOT_SD = i.BOOT_SD, CI_LO = i.CI_LO, CI_HI = i.CI_HI
+      )]
     }
-    iss_ay_dt  <- data.table::rbindlist(iss_ay_rows)
-    cell_ay_dt <- data.table::rbindlist(cell_ay_rows)
-    AF1[iss_ay_dt, on = "YEAR", `:=`(
-      BootESS = i.BootESS_AGE, BootESS_VR = i.BootESS_AGE_VR, BootESS_MC_CV = i.BootESS_MC_CV
-    )]
-    af_key_y <- if (!use_sex) c("YEAR", "AGE") else c("YEAR", "SEX", "AGE")
-    AF1[cell_ay_dt, on = af_key_y, `:=`(
-      BOOT_MEAN = i.BOOT_MEAN, BOOT_SD = i.BOOT_SD, CI_LO = i.CI_LO, CI_HI = i.CI_HI
-    )]
 
-    n_ayg         <- nrow(af_yg_meta)
-    iss_ayg_rows  <- vector("list", n_ayg)
-    cell_ayg_rows <- vector("list", n_ayg)
-    for (r_i in seq_len(n_ayg)) {
-      yr    <- af_yg_meta$YEAR[r_i]
-      gr    <- af_yg_meta$GEAR[r_i]
-      key_c <- af_yg_keys[r_i]
-      p_hat <- AF1.1[YEAR == yr & GEAR == gr]$FREQ
-      iss   <- calc_iss_from_replicates(p_hat, boot_ayg[[key_c]])
-      iss_ayg_rows[[r_i]] <- data.table::data.table(
-        YEAR = yr, GEAR = gr, BootESS_AGE = iss$iss_hm, BootESS_AGE_VR = iss$iss_vr, BootESS_MC_CV = iss$mc_cv
-      )
-      if (!use_sex) {
-        cell_ayg_rows[[r_i]] <- data.table::data.table(
-          YEAR = yr, GEAR = gr, AGE = age_vec,
-          BOOT_MEAN = iss$p_bar, BOOT_SD = iss$p_sd, CI_LO = iss$ci_lo, CI_HI = iss$ci_hi
+    if (nrow(af_yg_meta) > 0L) {
+      boot_ayg      <- stats::setNames(res_boot[[4L]], af_yg_keys)
+      n_ayg         <- nrow(af_yg_meta)
+      iss_ayg_rows  <- vector("list", n_ayg)
+      cell_ayg_rows <- vector("list", n_ayg)
+      for (r_i in seq_len(n_ayg)) {
+        yr    <- af_yg_meta$YEAR[r_i]
+        gr    <- af_yg_meta$GEAR[r_i]
+        key_c <- af_yg_keys[r_i]
+        p_hat <- AF1.1[YEAR == yr & GEAR == gr]$FREQ
+        iss   <- calc_iss_from_replicates(p_hat, boot_ayg[[key_c]])
+        iss_ayg_rows[[r_i]] <- data.table::data.table(
+          YEAR = yr, GEAR = gr, BootESS_AGE = iss$iss_hm, BootESS_AGE_VR = iss$iss_vr, BootESS_MC_CV = iss$mc_cv
         )
-      } else {
-        cell_ayg_rows[[r_i]] <- data.table::data.table(
-          YEAR = yr, GEAR = gr, SEX = rep(sexs, each = K_ages), AGE = rep(age_vec, times = 3L),
-          BOOT_MEAN = iss$p_bar, BOOT_SD = iss$p_sd, CI_LO = iss$ci_lo, CI_HI = iss$ci_hi
+        if (!use_sex) {
+          cell_ayg_rows[[r_i]] <- data.table::data.table(
+            YEAR = yr, GEAR = gr, AGE = age_vec,
+            BOOT_MEAN = iss$p_bar, BOOT_SD = iss$p_sd, CI_LO = iss$ci_lo, CI_HI = iss$ci_hi
+          )
+        } else {
+          cell_ayg_rows[[r_i]] <- data.table::data.table(
+            YEAR = yr, GEAR = gr, SEX = rep(sexs, each = K_ages), AGE = rep(age_vec, times = 3L),
+            BOOT_MEAN = iss$p_bar, BOOT_SD = iss$p_sd, CI_LO = iss$ci_lo, CI_HI = iss$ci_hi
+          )
+        }
+      }
+      iss_ayg_dt  <- data.table::rbindlist(iss_ayg_rows)
+      cell_ayg_dt <- data.table::rbindlist(cell_ayg_rows)
+      AF1.1[iss_ayg_dt, on = c("YEAR", "GEAR"), `:=`(
+        BootESS = i.BootESS_AGE, BootESS_VR = i.BootESS_AGE_VR, BootESS_MC_CV = i.BootESS_MC_CV
+      )]
+      af_key_yg <- if (!use_sex) c("YEAR", "GEAR", "AGE") else c("YEAR", "GEAR", "SEX", "AGE")
+      AF1.1[cell_ayg_dt, on = af_key_yg, `:=`(
+        BOOT_MEAN = i.BOOT_MEAN, BOOT_SD = i.BOOT_SD, CI_LO = i.CI_LO, CI_HI = i.CI_HI
+      )]
+    }
+
+    populate_cond_table <- function(dt_cond, meta_dt, boot_list, slice_keys, val_col, val_vec, is_caal) {
+      if (is.null(dt_cond) || nrow(dt_cond) == 0L || is.null(meta_dt) || nrow(meta_dt) == 0L) {
+        return(dt_cond)
+      }
+      # Since dt_cond is sorted in exact (slice_keys, val_col) order with `length(val_vec)` rows per slice:
+      n_sl <- nrow(meta_dt)
+      K_v  <- length(val_vec)
+      f_all <- dt_cond$FREQ
+      ess_v <- numeric(n_sl)
+      vr_v  <- numeric(n_sl)
+      cv_v  <- numeric(n_sl)
+      pp_v  <- numeric(n_sl)
+      b_mean <- numeric(n_sl * K_v)
+      b_sd   <- numeric(n_sl * K_v)
+      b_lo   <- numeric(n_sl * K_v)
+      b_hi   <- numeric(n_sl * K_v)
+
+      for (si in seq_len(n_sl)) {
+        rng_i <- ((si - 1L) * K_v + 1L):(si * K_v)
+        p_hat_s <- f_all[rng_i]
+        n_cap <- if (is_caal) meta_dt$NSAMP_BIN[si] else {
+          if (meta_dt$NSAMP_AGE_CLASS[si] > 0L) meta_dt$NSAMP_AGE_CLASS[si] else NA_real_
+        }
+        d_fb  <- if (is_caal) meta_dt$DEFF_CAAL_BORROW[si] else 1.5
+        iss_c <- calc_cond_iss_from_replicates(
+          p_hat_s, boot_list[[si]],
+          n_samp_cap = n_cap, deff_fallback = d_fb, cap_at_nsamp = is_caal
+        )
+        ess_v[si] <- iss_c$iss_hm
+        vr_v[si]  <- iss_c$iss_vr
+        cv_v[si]  <- iss_c$mc_cv
+        pp_v[si]  <- iss_c$pos_prop
+        b_mean[rng_i] <- iss_c$p_bar
+        b_sd[rng_i]   <- iss_c$p_sd
+        b_lo[rng_i]   <- iss_c$ci_lo
+        b_hi[rng_i]   <- iss_c$ci_hi
+      }
+
+      dt_cond[, `:=`(
+        BootESS       = rep(ess_v, each = K_v),
+        BootESS_VR    = rep(vr_v,  each = K_v),
+        BootESS_MC_CV = rep(cv_v,  each = K_v),
+        BOOT_POS_PROP = rep(pp_v,  each = K_v),
+        BOOT_MEAN     = b_mean,
+        BOOT_SD       = b_sd,
+        CI_LO         = b_lo,
+        CI_HI         = b_hi
+      )]
+      dt_cond
+    }
+
+    if (do_caal) {
+      CAAL1 <- populate_cond_table(
+        CAAL1, caal_s_meta, res_boot[[5L]],
+        if (!use_sex) c("YEAR", "LENGTH") else c("YEAR", "SEX", "LENGTH"),
+        "AGE", age_vec, TRUE
+      )
+      if (!is.null(CAAL1.1) && nrow(CAAL1.1) > 0L) {
+        CAAL1.1 <- populate_cond_table(
+          CAAL1.1, caal_g_meta, res_boot[[6L]],
+          if (!use_sex) c("YEAR", "GEAR", "LENGTH") else c("YEAR", "GEAR", "SEX", "LENGTH"),
+          "AGE", age_vec, TRUE
         )
       }
     }
-    iss_ayg_dt  <- data.table::rbindlist(iss_ayg_rows)
-    cell_ayg_dt <- data.table::rbindlist(cell_ayg_rows)
-    AF1.1[iss_ayg_dt, on = c("YEAR", "GEAR"), `:=`(
-      BootESS = i.BootESS_AGE, BootESS_VR = i.BootESS_AGE_VR, BootESS_MC_CV = i.BootESS_MC_CV
-    )]
-    af_key_yg <- if (!use_sex) c("YEAR", "GEAR", "AGE") else c("YEAR", "GEAR", "SEX", "AGE")
-    AF1.1[cell_ayg_dt, on = af_key_yg, `:=`(
-      BOOT_MEAN = i.BOOT_MEAN, BOOT_SD = i.BOOT_SD, CI_LO = i.CI_LO, CI_HI = i.CI_HI
-    )]
+
+    if (do_claa) {
+      CLAA1 <- populate_cond_table(
+        CLAA1, claa_s_meta, res_boot[[7L]],
+        if (!use_sex) c("YEAR", "AGE") else c("YEAR", "SEX", "AGE"),
+        "LENGTH", target_bins, FALSE
+      )
+      if (!is.null(CLAA1.1) && nrow(CLAA1.1) > 0L) {
+        CLAA1.1 <- populate_cond_table(
+          CLAA1.1, claa_g_meta, res_boot[[8L]],
+          if (!use_sex) c("YEAR", "GEAR", "AGE") else c("YEAR", "GEAR", "SEX", "AGE"),
+          "LENGTH", target_bins, FALSE
+        )
+      }
+    }
   }
 
   list(
@@ -1480,6 +2282,10 @@ run_three_stage_bootstrap <- function(
     LF1.1      = LF1.1,
     AF1        = AF1,
     AF1.1      = AF1.1,
+    CAAL1      = CAAL1,
+    CAAL1.1    = CAAL1.1,
+    CLAA1      = CLAA1,
+    CLAA1.1    = CLAA1.1,
     deff_table = strata_meta[, .(YEAR, GEAR, AREA2, MONTH, YAGM_NHAUL, YAGM_NVESSEL, DEFF_BORROW)]
   )
 }
@@ -1541,6 +2347,21 @@ run_three_stage_bootstrap <- function(
 #'   (default `200L`).
 #' @param ialk_tol Numeric EM convergence tolerance on `max(abs(pi_new - pi))`
 #'   for `alk_borrow = "ialk"` (default `1e-7`).
+#' @param conditional Character option requesting conditional composition tables
+#'   and 3-stage bootstrap `BootESS` (default `"none"`):
+#'   * `"none"`: Only marginal length (and marginal age when `AGE = TRUE`) tables.
+#'   * `"caal"`: Empirical **Conditional Age-at-Length** \eqn{\hat{P}(A \mid L_{\text{bin}})}
+#'     (`caal_single`, `caal_by_gear`) formatted for Stock Synthesis (`Lbin_lo = Lbin_hi = LENGTH`),
+#'     with 3-stage (`Vessel -> Haul -> Otolith`) + Option A single-vessel `BootESS`
+#'     capped at `NSAMP_BIN`.
+#'   * `"claa"`: Catch-weighted **Conditional Length-at-Age** \eqn{\hat{P}(L_{\text{bin}} \mid A)}
+#'     (`claa_single`, `claa_by_gear`) derived via Bayes' inversion of the joint
+#'     1-cm catch-at-(length, age) surface (eliminating length-stratified otolith
+#'     quota bias), with continuous `MEAN_LEN_AT_AGE`, `SD_LEN_AT_AGE`, and coupled
+#'     two-stage `BootESS`.
+#'   * `"both"`: Returns both `caal_*` and `claa_*` tables.
+#' @param min_cond_samp Integer minimum aged specimens required to emit a CAAL
+#'   length-bin slice or CLAA age-class slice (default `1L`).
 #' @param boot_ess Logical; if `TRUE`, runs the 3-stage hierarchical bootstrap
 #'   (`Vessel -> Haul -> Fish/Otolith`) with Option A Dirichlet-Multinomial
 #'   variance borrowing on single-vessel/single-haul strata.
@@ -1549,10 +2370,13 @@ run_three_stage_bootstrap <- function(
 #' @param default_deff Numeric fallback overdispersion design effect used only
 #'   if zero multi-vessel strata exist across the dataset (default `3.0`).
 #'
-#' @return When `AGE = FALSE`, a 2-element `list(LF_single, LF_by_gear)` with
-#'   `catch_coverage` and `borrowed_deff` attached as attributes. When `AGE = TRUE`,
-#'   a named list containing `length_single`, `length_by_gear`, `age_single`,
-#'   `age_by_gear`, `catch_coverage`, and `borrowed_deff`.
+#' @return When `AGE = FALSE` and `conditional = "none"`, a 2-element
+#'   `list(LF_single, LF_by_gear)` with `catch_coverage` and `borrowed_deff`
+#'   attached as attributes. When `AGE = TRUE` (or `conditional != "none"`), a
+#'   named list containing `length_single`, `length_by_gear`, `age_single`,
+#'   `age_by_gear`, `catch_coverage`, `borrowed_deff`, plus `caal_single` /
+#'   `caal_by_gear` (when `conditional` is `"caal"` or `"both"`) and
+#'   `claa_single` / `claa_by_gear` (when `conditional` is `"claa"` or `"both"`).
 #' @export
 #' @references
 #' Hoenig, J. M., & Heisey, D. M. (1987). Use of a log-linear model with the EM
@@ -1592,12 +2416,16 @@ compute_catch_compositions <- function(
   ialk_smooth_sd = 1.5,
   ialk_max_iter = 200L,
   ialk_tol = 1e-7,
+  conditional = c("none", "caal", "claa", "both"),
+  min_cond_samp = 1L,
   boot_ess = FALSE,
   boot_n = 500L,
   boot_seed = NULL,
   default_deff = 3.0
 ) {
-  alk_borrow <- normalize_alk_borrow(alk_borrow)
+  alk_borrow  <- normalize_alk_borrow(alk_borrow)
+  conditional <- normalize_conditional(conditional)
+  if (conditional != "none" && !isTRUE(AGE)) AGE <- TRUE
   valid_gears <- c("POT", "TRW", "HAL")
 
   ## 1. Expand Blend/CAS catch tonnage (TONS) to total catch numbers (YAGM_TNUM)
@@ -1895,21 +2723,32 @@ compute_catch_compositions <- function(
   catch_cov_summary <- merge(catch_cov_summary, tvd_dt, by = "YEAR", all.x = TRUE)
   data.table::setorder(catch_cov_summary, YEAR)
 
-  ## 4. Optional Catch-Weighted Fishery Age Composition via Hierarchical ALK
-  ages <- NULL
-  AF1 <- NULL
-  AF1.1 <- NULL
+  ## 4. Optional Catch-Weighted Fishery Age, CAAL, and CLAA Compositions
+  ages    <- NULL
+  AF1     <- NULL
+  AF1.1   <- NULL
+  CAAL1   <- NULL
+  CAAL1.1 <- NULL
+  CLAA1   <- NULL
+  CLAA1.1 <- NULL
+  want_caal <- conditional %in% c("caal", "both")
+  want_claa <- conditional %in% c("claa", "both")
+
   if (AGE) {
     if (is.null(age_dt) || nrow(age_dt) == 0L) {
       warning("AGE = TRUE requested, but no observer age records were found.", call. = FALSE)
-      AF1 <- data.table::data.table()
+      AF1   <- data.table::data.table()
       AF1.1 <- data.table::data.table()
+      if (want_caal) { CAAL1 <- data.table::data.table(); CAAL1.1 <- data.table::data.table() }
+      if (want_claa) { CLAA1 <- data.table::data.table(); CLAA1.1 <- data.table::data.table() }
     } else {
       ages <- prepare_age_records(age_dt, min_age = min_age, max_age = max_age, valid_gears = valid_gears)
       if (nrow(ages) == 0L) {
         warning("AGE = TRUE requested, but no observer age records met min_age/gear filters.", call. = FALSE)
-        AF1 <- data.table::data.table()
+        AF1   <- data.table::data.table()
         AF1.1 <- data.table::data.table()
+        if (want_caal) { CAAL1 <- data.table::data.table(); CAAL1.1 <- data.table::data.table() }
+        if (want_claa) { CLAA1 <- data.table::data.table(); CLAA1.1 <- data.table::data.table() }
       } else {
         max_raw_len_age <- as.integer(ceiling(max(c(y_kept$LENGTH, ages$LENGTH, 1))))
         age_res <- project_alk_age_compositions(
@@ -1926,10 +2765,30 @@ compute_catch_compositions <- function(
           max_raw_len         = max_raw_len_age,
           ialk_smooth_sd      = ialk_smooth_sd,
           ialk_max_iter       = ialk_max_iter,
-          ialk_tol            = ialk_tol
+          ialk_tol            = ialk_tol,
+          do_claa             = want_claa,
+          target_bins         = target_bins,
+          min_cond_samp       = min_cond_samp
         )
         AF1   <- age_res$age_single
         AF1.1 <- age_res$age_by_gear
+        if (want_claa) {
+          CLAA1   <- age_res$claa_single
+          CLAA1.1 <- age_res$claa_by_gear
+        }
+        if (want_caal) {
+          caal_res <- compute_caal_compositions(
+            ages                = ages[YEAR %in% years_present],
+            target_bins         = target_bins,
+            SEX                 = SEX,
+            min_age             = min_age,
+            max_age             = max_age,
+            min_cond_samp       = min_cond_samp,
+            alk_bin_fallback_cm = alk_bin_fallback_cm
+          )
+          CAAL1   <- caal_res$caal_single
+          CAAL1.1 <- caal_res$caal_by_gear
+        }
         if (nrow(AF1) > 0L) {
           AF1[, `:=`(
             BootESS = NA_real_, BootESS_VR = NA_real_, BootESS_MC_CV = NA_real_,
@@ -1969,6 +2828,11 @@ compute_catch_compositions <- function(
       ialk_smooth_sd      = ialk_smooth_sd,
       ialk_max_iter       = ialk_max_iter,
       ialk_tol            = ialk_tol,
+      conditional         = conditional,
+      CAAL1               = CAAL1,
+      CAAL1.1             = CAAL1.1,
+      CLAA1               = CLAA1,
+      CLAA1.1             = CLAA1.1,
       boot_n              = boot_n,
       boot_seed           = boot_seed,
       default_deff        = default_deff
@@ -1977,6 +2841,10 @@ compute_catch_compositions <- function(
     LF1.1      <- boot_out$LF1.1
     AF1        <- boot_out$AF1
     AF1.1      <- boot_out$AF1.1
+    CAAL1      <- boot_out$CAAL1
+    CAAL1.1    <- boot_out$CAAL1.1
+    CLAA1      <- boot_out$CLAA1
+    CLAA1.1    <- boot_out$CLAA1.1
     deff_table <- boot_out$deff_table
   }
 
@@ -1987,7 +2855,7 @@ compute_catch_compositions <- function(
     return(out)
   }
 
-  list(
+  out_named <- list(
     length_single  = LF1,
     length_by_gear = LF1.1,
     age_single     = AF1,
@@ -1995,6 +2863,15 @@ compute_catch_compositions <- function(
     catch_coverage = catch_cov_summary,
     borrowed_deff  = deff_table
   )
+  if (want_caal) {
+    out_named$caal_single  <- CAAL1
+    out_named$caal_by_gear <- CAAL1.1
+  }
+  if (want_claa) {
+    out_named$claa_single  <- CLAA1
+    out_named$claa_by_gear <- CLAA1.1
+  }
+  out_named
 }
 
 #' @noRd
@@ -2050,11 +2927,15 @@ project_alk_age_compositions <- function(
   max_raw_len = NULL,
   ialk_smooth_sd = 1.5,
   ialk_max_iter = 200L,
-  ialk_tol = 1e-7
+  ialk_tol = 1e-7,
+  do_claa = FALSE,
+  target_bins = NULL,
+  min_cond_samp = 1L
 ) {
   alk_borrow <- normalize_alk_borrow(alk_borrow)
   min_ages_num <- as.numeric(min_ages)
   if (is.na(min_ages_num) || min_ages_num < 1) min_ages_num <- 1
+  min_cond_n <- max(1L, as.integer(round(min_cond_samp)))
 
   age_vec <- seq.int(as.integer(min_age), as.integer(max_age))
   K_ages <- length(age_vec)
@@ -2062,6 +2943,13 @@ project_alk_age_compositions <- function(
   bw <- max(1L, as.integer(alk_bin_fallback_cm))
   if (is.null(max_raw_len)) {
     max_raw_len <- as.integer(ceiling(max(c(LF1$LENGTH, ages$LENGTH, 1))))
+  }
+
+  do_claa <- isTRUE(do_claa) && !is.null(target_bins) && length(target_bins) > 0L
+  if (do_claa) {
+    K_bins <- length(target_bins)
+    raw_len_seq <- as.numeric(seq_len(max_raw_len))
+    raw_to_bin  <- match(map_to_len_bins(raw_len_seq, target_bins), target_bins)
   }
 
   ages <- data.table::copy(ages)
@@ -2073,7 +2961,115 @@ project_alk_age_compositions <- function(
   borrow_years <- if (alk_borrow == "none") integer(0) else sort(setdiff(all_lf_years, annual_years))
 
   if (length(annual_years) == 0L && length(borrow_years) == 0L) {
-    return(list(age_single = data.table::data.table(), age_by_gear = data.table::data.table()))
+    return(list(
+      age_single  = data.table::data.table(),
+      age_by_gear = data.table::data.table(),
+      claa_single = if (do_claa) data.table::data.table() else NULL,
+      claa_by_gear = if (do_claa) data.table::data.table() else NULL
+    ))
+  }
+
+  # Helper converting 1-cm joint surface (proj_dt or dense vector + ALK/IALK) into binned CLAA rows
+  build_claa_from_proj_dt <- function(proj_dt, grp_cols, method_str) {
+    if (is.null(proj_dt) || nrow(proj_dt) == 0L) return(data.table::data.table())
+    pdt <- data.table::copy(proj_dt)
+    pdt[, `:=`(
+      LEN_INT  = pmax(1L, pmin(max_raw_len, as.integer(round(LENGTH)))),
+      JOINT_WT = FREQ * P_AGE
+    )]
+    yr_grp <- intersect(c("YEAR", "GEAR"), grp_cols)
+    pdt[, JOINT_WT := JOINT_WT / sum(JOINT_WT), by = yr_grp]
+
+    age_grp <- c(grp_cols, "AGE")
+    pdt[, AGE := AGE_BIN]
+    meta_a <- pdt[, .(
+      CATCH_AGE_PROP  = sum(JOINT_WT),
+      MEAN_LEN_AT_AGE = sum(LEN_INT * JOINT_WT) / sum(JOINT_WT)
+    ), by = age_grp]
+    meta_a <- meta_a[CATCH_AGE_PROP > 1e-8]
+    if (nrow(meta_a) == 0L) return(data.table::data.table())
+
+    pdt <- merge(pdt, meta_a, by = age_grp)
+    sd_dt <- pdt[, .(
+      SD_LEN_AT_AGE = sqrt(pmax(0.0, sum(((LEN_INT - MEAN_LEN_AT_AGE[1L])^2) * JOINT_WT) / sum(JOINT_WT)))
+    ), by = age_grp]
+    meta_a <- merge(meta_a, sd_dt, by = age_grp)
+    meta_a[, ALK_METHOD := method_str]
+    data.table::setorderv(meta_a, age_grp)
+    meta_a[, SLICE_ID := .I]
+
+    pdt[, LEN_BIN := target_bins[raw_to_bin[LEN_INT]]]
+    bin_wt <- pdt[, .(WT_B = sum(JOINT_WT)), by = c(age_grp, "LEN_BIN")]
+    bin_wt[, FREQ := WT_B / sum(WT_B), by = age_grp]
+    bin_wt <- merge(bin_wt, meta_a[, c(age_grp, "SLICE_ID"), with = FALSE], by = age_grp)
+
+    grid_c <- meta_a[, .(LENGTH = target_bins),
+                     by = c(age_grp, "SLICE_ID", "CATCH_AGE_PROP", "MEAN_LEN_AT_AGE", "SD_LEN_AT_AGE", "ALK_METHOD")]
+    out_c <- merge(grid_c, bin_wt[, .(SLICE_ID, LENGTH = LEN_BIN, FREQ)], by = c("SLICE_ID", "LENGTH"), all.x = TRUE)
+    out_c[is.na(FREQ), FREQ := 0.0]
+    out_c[, SLICE_ID := NULL]
+    out_c
+  }
+
+  build_claa_from_bor_vec <- function(p_raw_vec, mode_ialk, prob_base = NULL, prob_s1 = NULL, prob_s2 = NULL,
+                                      G_base = NULL, G_s_list = NULL, pi_age = NULL,
+                                      yr_val, gr_val = NULL, method_str) {
+    n_sx <- if (SEX) 3L else 1L
+    j_list <- vector("list", n_sx)
+    tot_all <- 0.0
+    for (sx in seq_len(n_sx)) {
+      p_sl <- if (SEX) p_raw_vec[((sx - 1L) * max_raw_len + 1L):(sx * max_raw_len)] else p_raw_vec
+      jr <- matrix(0.0, nrow = max_raw_len, ncol = K_ages)
+      pos_l <- which(p_sl > 0)
+      if (!mode_ialk) {
+        pr_m <- if (!SEX || sx == 3L) prob_base else if (sx == 1L) prob_s1 else prob_s2
+        if (length(pos_l) > 0L) jr[pos_l, ] <- p_sl[pos_l] * pr_m[pos_l, , drop = FALSE]
+      } else {
+        G_m <- if (!SEX || sx == 3L) G_base else G_s_list[[sx]]
+        pi_sl <- if (SEX) pi_age[((sx - 1L) * K_ages + 1L):(sx * K_ages)] else pi_age
+        if (sum(pi_sl) > 0 && length(pos_l) > 0L) {
+          for (l in pos_l) {
+            g_pi <- G_m[l, ] * pi_sl
+            den  <- sum(g_pi)
+            if (den > 1e-30) jr[l, ] <- (p_sl[l] / den) * g_pi
+          }
+        }
+      }
+      j_list[[sx]] <- jr
+      tot_all <- tot_all + sum(jr)
+    }
+    if (tot_all <= 0) return(data.table::data.table())
+
+    rows_out <- list()
+    for (sx in seq_len(n_sx)) {
+      jr <- j_list[[sx]] / tot_all
+      for (a_i in seq_len(K_ages)) {
+        col_j <- jr[, a_i]
+        t_ja  <- sum(col_j)
+        if (t_ja < 1e-4) next
+        mu_la <- sum(raw_len_seq * col_j) / t_ja
+        sd_la <- sqrt(max(0.0, sum(((raw_len_seq - mu_la)^2) * col_j) / t_ja))
+        jb    <- numeric(K_bins)
+        rs_b  <- rowsum(matrix(col_j, ncol = 1L), raw_to_bin, reorder = TRUE)
+        jb[as.integer(rownames(rs_b))] <- rs_b[, 1L]
+        jb <- jb / sum(jb)
+
+        dt_one <- data.table::data.table(YEAR = yr_val)
+        if (!is.null(gr_val)) dt_one[, GEAR := gr_val]
+        if (SEX) dt_one[, SEX := sexs[sx]]
+        dt_one <- dt_one[, .(
+          AGE             = age_vec[a_i],
+          LENGTH          = target_bins,
+          FREQ            = jb,
+          CATCH_AGE_PROP  = t_ja,
+          MEAN_LEN_AT_AGE = mu_la,
+          SD_LEN_AT_AGE   = sd_la,
+          ALK_METHOD      = method_str
+        ), by = names(dt_one)]
+        rows_out[[length(rows_out) + 1L]] <- dt_one
+      }
+    }
+    if (length(rows_out) == 0L) data.table::data.table() else data.table::rbindlist(rows_out)
   }
 
   make_alk <- function(dt, by_cols) {
@@ -2104,8 +3100,10 @@ project_alk_age_compositions <- function(
   ## ---------------------------------------------------------------------------
   ## Part 1: Annual Empirical ALK for `annual_years` (`N_TOT >= min_ages`)
   ## ---------------------------------------------------------------------------
-  AF1_ann <- NULL
-  AF11_ann <- NULL
+  AF1_ann    <- NULL
+  AF11_ann   <- NULL
+  CLAA1_ann  <- NULL
+  CLAA11_ann <- NULL
   if (length(annual_years) > 0L) {
     ages_ann <- ages[YEAR %in% annual_years]
     alk_y_len    <- make_alk(ages_ann, c("YEAR", "LENGTH"))
@@ -2211,13 +3209,20 @@ project_alk_age_compositions <- function(
       AF11_ann[is.na(FREQ), FREQ := 0]
       AF11_ann[, ALK_METHOD := "annual"]
     }
+
+    if (do_claa) {
+      CLAA1_ann  <- build_claa_from_proj_dt(proj_s, if (!SEX) "YEAR" else c("YEAR", "SEX"), "annual")
+      CLAA11_ann <- build_claa_from_proj_dt(proj_g, if (!SEX) c("YEAR", "GEAR") else c("YEAR", "GEAR", "SEX"), "annual")
+    }
   }
 
   ## ---------------------------------------------------------------------------
   ## Part 2: Borrowed Years (`"pool"` or `"ialk"` for `N_TOT < min_ages`)
   ## ---------------------------------------------------------------------------
-  AF1_bor <- NULL
-  AF11_bor <- NULL
+  AF1_bor    <- NULL
+  AF11_bor   <- NULL
+  CLAA1_bor  <- NULL
+  CLAA11_bor <- NULL
   if (length(borrow_years) > 0L) {
     l_to_coarse <- as.integer(floor(seq_len(max_raw_len) / bw)) + 1L
     n_coarse <- max(l_to_coarse)
@@ -2285,6 +3290,7 @@ project_alk_age_compositions <- function(
     }
 
     # A2. Single-Fleet Borrowed Years
+    claa_bor_s_list <- list()
     bor_s_rows <- lapply(borrow_years, function(yr_b) {
       sub_lf <- LF1[YEAR == yr_b & FREQ > 0]
       p_raw <- lf_slice_to_raw_vec(sub_lf, SEX)
@@ -2292,10 +3298,23 @@ project_alk_age_compositions <- function(
         p_age <- project_forward_alk_vec(p_raw, max_raw_len, SEX, p_pool_all,
                                          if (SEX) p_pool_s1 else NULL, if (SEX) p_pool_s2 else NULL)
         cov_val <- if (!SEX) sum(p_raw[exact_1cm_pos]) else NA_real_
+        if (do_claa) {
+          claa_bor_s_list[[length(claa_bor_s_list) + 1L]] <<- build_claa_from_bor_vec(
+            p_raw, FALSE, prob_base = p_pool_all,
+            prob_s1 = if (SEX) p_pool_s1 else NULL, prob_s2 = if (SEX) p_pool_s2 else NULL,
+            yr_val = yr_b, method_str = "pool"
+          )
+        }
       } else {
         p_age <- deconvolve_ialk_vec(p_raw, max_raw_len, SEX, G_all_pt, G_s_pt,
                                      max_iter = ialk_max_iter, tol = ialk_tol)
         cov_val <- NA_real_
+        if (do_claa) {
+          claa_bor_s_list[[length(claa_bor_s_list) + 1L]] <<- build_claa_from_bor_vec(
+            p_raw, TRUE, G_base = G_all_pt, G_s_list = G_s_pt, pi_age = p_age,
+            yr_val = yr_b, method_str = "ialk"
+          )
+        }
       }
       if (!SEX) {
         data.table::data.table(
@@ -2310,8 +3329,12 @@ project_alk_age_compositions <- function(
       }
     })
     AF1_bor <- data.table::rbindlist(bor_s_rows, use.names = TRUE, fill = TRUE)
+    if (do_claa && length(claa_bor_s_list) > 0L) {
+      CLAA1_bor <- data.table::rbindlist(claa_bor_s_list, use.names = TRUE, fill = TRUE)
+    }
 
     # B2. Multi-Gear Borrowed Years
+    claa_bor_g_list <- list()
     yg_bor <- unique(LF1.1[YEAR %in% borrow_years & FREQ > 0, .(YEAR, GEAR)])
     data.table::setorder(yg_bor, YEAR, GEAR)
     if (nrow(yg_bor) > 0L) {
@@ -2329,6 +3352,7 @@ project_alk_age_compositions <- function(
           }
           if (!SEX) {
             p_age <- project_forward_alk_vec(p_raw, max_raw_len, FALSE, pg_base)
+            pg1 <- NULL; pg2 <- NULL
           } else {
             if (alk_by_gear && !is.null(pool_cnt_gs[[gr_b]])) {
               fb1 <- norm_alk_with_fallback(pool_cnt_g[[gr_b]], p_pool_s1)
@@ -2340,6 +3364,12 @@ project_alk_age_compositions <- function(
               pg2 <- p_pool_s2
             }
             p_age <- project_forward_alk_vec(p_raw, max_raw_len, TRUE, pg_base, pg1, pg2)
+          }
+          if (do_claa) {
+            claa_bor_g_list[[length(claa_bor_g_list) + 1L]] <<- build_claa_from_bor_vec(
+              p_raw, FALSE, prob_base = pg_base, prob_s1 = pg1, prob_s2 = pg2,
+              yr_val = yr_b, gr_val = gr_b, method_str = "pool"
+            )
           }
         } else {
           Gg_pt <- if (alk_by_gear && !is.null(pool_cnt_g[[gr_b]])) {
@@ -2359,6 +3389,12 @@ project_alk_age_compositions <- function(
           } else NULL
           p_age <- deconvolve_ialk_vec(p_raw, max_raw_len, SEX, Gg_pt, Ggs_pt,
                                        max_iter = ialk_max_iter, tol = ialk_tol)
+          if (do_claa) {
+            claa_bor_g_list[[length(claa_bor_g_list) + 1L]] <<- build_claa_from_bor_vec(
+              p_raw, TRUE, G_base = Gg_pt, G_s_list = Ggs_pt, pi_age = p_age,
+              yr_val = yr_b, gr_val = gr_b, method_str = "ialk"
+            )
+          }
         }
 
         if (!SEX) {
@@ -2371,6 +3407,9 @@ project_alk_age_compositions <- function(
         }
       })
       AF11_bor <- data.table::rbindlist(bor_g_rows, use.names = TRUE, fill = TRUE)
+      if (do_claa && length(claa_bor_g_list) > 0L) {
+        CLAA11_bor <- data.table::rbindlist(claa_bor_g_list, use.names = TRUE, fill = TRUE)
+      }
     }
   }
 
@@ -2430,7 +3469,66 @@ project_alk_age_compositions <- function(
     }
   }
 
-  list(age_single = AF1, age_by_gear = AF1.1)
+  CLAA1  <- NULL
+  CLAA11 <- NULL
+  if (do_claa) {
+    finalize_claa <- function(claa_dt, by_age_cols, pool_age_cols) {
+      if (is.null(claa_dt) || nrow(claa_dt) == 0L) return(data.table::data.table())
+      cnt_ann  <- ages[, .(NSAMP_AGE_CLASS = .N), by = c(setdiff(by_age_cols, "AGE"), "AGE_BIN")]
+      data.table::setnames(cnt_ann, "AGE_BIN", "AGE")
+      cnt_pool <- ages[, .(POOL_NSAMP = .N), by = c(setdiff(pool_age_cols, "AGE"), "AGE_BIN")]
+      data.table::setnames(cnt_pool, "AGE_BIN", "AGE")
+
+      out <- merge(claa_dt, cnt_ann, by = by_age_cols, all.x = TRUE)
+      out[is.na(NSAMP_AGE_CLASS), NSAMP_AGE_CLASS := 0L]
+      out <- merge(out, cnt_pool, by = pool_age_cols, all.x = TRUE)
+      out[is.na(POOL_NSAMP), POOL_NSAMP := 0L]
+
+      out <- out[
+        (ALK_METHOD == "annual" & NSAMP_AGE_CLASS >= min_cond_n & CATCH_AGE_PROP > 1e-8) |
+          (ALK_METHOD != "annual" & POOL_NSAMP >= min_cond_n & CATCH_AGE_PROP >= 1e-4)
+      ]
+      out[, POOL_NSAMP := NULL]
+      if (nrow(out) == 0L) return(data.table::data.table())
+
+      out[, `:=`(
+        BootESS = NA_real_, BootESS_VR = NA_real_, BootESS_MC_CV = NA_real_,
+        BOOT_POS_PROP = NA_real_, BOOT_MEAN = NA_real_, BOOT_SD = NA_real_,
+        CI_LO = NA_real_, CI_HI = NA_real_
+      )]
+      ord_c <- c(by_age_cols, "LENGTH")
+      data.table::setcolorder(
+        out,
+        c(ord_c, "FREQ", "CATCH_AGE_PROP", "MEAN_LEN_AT_AGE", "SD_LEN_AT_AGE",
+          "NSAMP_AGE_CLASS", "ALK_METHOD", "BootESS", "BootESS_VR", "BootESS_MC_CV",
+          "BOOT_POS_PROP", "BOOT_MEAN", "BOOT_SD", "CI_LO", "CI_HI")
+      )
+      data.table::setorderv(out, ord_c)
+      out
+    }
+
+    CLAA1 <- finalize_claa(
+      data.table::rbindlist(list(CLAA1_ann, CLAA1_bor), use.names = TRUE, fill = TRUE),
+      if (!SEX) c("YEAR", "AGE") else c("YEAR", "SEX", "AGE"),
+      if (!SEX) "AGE" else c("SEX", "AGE")
+    )
+    CLAA11 <- finalize_claa(
+      data.table::rbindlist(list(CLAA11_ann, CLAA11_bor), use.names = TRUE, fill = TRUE),
+      if (!SEX) c("YEAR", "GEAR", "AGE") else c("YEAR", "GEAR", "SEX", "AGE"),
+      if (!SEX) {
+        if (alk_by_gear) c("GEAR", "AGE") else "AGE"
+      } else {
+        if (alk_by_gear) c("GEAR", "SEX", "AGE") else c("SEX", "AGE")
+      }
+    )
+  }
+
+  list(
+    age_single   = AF1,
+    age_by_gear  = AF1.1,
+    claa_single  = CLAA1,
+    claa_by_gear = CLAA11
+  )
 }
 
 #' Pull and Harmonize Raw Fishery Length, Catch, and Age Tables from Oracle
@@ -2843,6 +3941,8 @@ FMA_ISS <- function(
   ialk_smooth_sd    = 1.5,
   ialk_max_iter     = 200L,
   ialk_tol          = 1e-7,
+  conditional       = c("none", "caal", "claa", "both"),
+  min_cond_samp     = 1L,
   boot_ess          = TRUE,
   boot_n            = 500L,
   boot_seed         = NULL,
@@ -2852,6 +3952,9 @@ FMA_ISS <- function(
   sql_dir           = NULL,
   raw_data          = NULL
 ) {
+  cond_norm <- normalize_conditional(conditional)
+  if (cond_norm != "none" && !isTRUE(AGE)) AGE <- TRUE
+
   if (is.null(raw_data)) {
     caller_env <- parent.frame()
     if (is.null(species))           species           <- get0("fsh_sp_str",   envir = caller_env)
@@ -2896,6 +3999,8 @@ FMA_ISS <- function(
     ialk_smooth_sd = ialk_smooth_sd,
     ialk_max_iter  = ialk_max_iter,
     ialk_tol       = ialk_tol,
+    conditional    = cond_norm,
+    min_cond_samp  = min_cond_samp,
     boot_ess       = boot_ess,
     boot_n         = boot_n,
     boot_seed      = boot_seed,
@@ -3168,12 +4273,110 @@ fma_diagnose <- function(comp) {
     data.table::setorder(age_qa, YEAR)
   }
 
-  structure(
-    list(
-      length_qa      = length_qa,
-      gear_length_qa = gear_length_qa,
-      age_qa         = age_qa
-    ),
-    class = c("fma_diagnostics", "list")
+  # 4. Optional Conditional Age-at-Length (CAAL) QA (`$caal_qa`)
+  caal_qa <- NULL
+  caal1 <- if (has_named && !is.null(comp$caal_single)) data.table::as.data.table(comp$caal_single) else NULL
+  if (!is.null(caal1) && nrow(caal1) > 0L) {
+    sl_cols <- intersect(c("YEAR", "SEX", "LENGTH"), names(caal1))
+    c_sl <- caal1[, .(
+      NSAMP_BIN     = NSAMP_BIN[1L],
+      NVESSEL_BIN   = NVESSEL_BIN[1L],
+      BootESS       = BootESS[1L],
+      BootESS_VR    = BootESS_VR[1L],
+      BOOT_POS_PROP = if ("BOOT_POS_PROP" %in% names(caal1)) BOOT_POS_PROP[1L] else NA_real_,
+      SL_BIAS       = if ("BOOT_MEAN" %in% names(caal1) && !all(is.na(BOOT_MEAN))) {
+        max(abs(BOOT_MEAN - FREQ), na.rm = TRUE)
+      } else {
+        NA_real_
+      }
+    ), by = sl_cols]
+
+    caal_qa <- c_sl[, .(
+      N_LBINS            = .N,
+      NSAMP_CAAL         = sum(NSAMP_BIN),
+      TOTAL_BootESS_CAAL = sum(BootESS),
+      TOTAL_BootESS_VR   = sum(BootESS_VR),
+      CAAL_ESS_RATIO     = sum(BootESS) / sum(BootESS_VR),
+      DEFF_CAAL          = data.table::fifelse(
+        !all(is.na(BootESS)) && sum(BootESS, na.rm = TRUE) > 0,
+        sum(NSAMP_BIN) / sum(BootESS, na.rm = TRUE),
+        NA_real_
+      ),
+      MEAN_BootESS_BIN   = mean(BootESS),
+      PROP_V1_BINS       = mean(NVESSEL_BIN == 1L),
+      MEAN_POS_PROP      = mean(BOOT_POS_PROP),
+      MAX_ABS_BIAS       = if (all(is.na(SL_BIAS))) NA_real_ else max(SL_BIAS, na.rm = TRUE)
+    ), by = .(YEAR)]
+
+    build_caal_flags <- function(dt) {
+      n <- nrow(dt)
+      out <- character(n)
+      for (i in seq_len(n)) {
+        fl <- character(0)
+        if (!is.na(dt$DEFF_CAAL[i]) && dt$DEFF_CAAL[i] > 3.0) fl <- c(fl, "HIGH_CAAL_CLUSTERING(DEFF>3)")
+        if (!is.na(dt$PROP_V1_BINS[i]) && dt$PROP_V1_BINS[i] > 0.50) fl <- c(fl, "HIGH_SINGLE_VESSEL_BINS(>50%)")
+        if (!is.na(dt$MEAN_POS_PROP[i]) && dt$MEAN_POS_PROP[i] < 0.70) fl <- c(fl, "SPARSE_BIN_COVERAGE(<70%)")
+        if (!is.na(dt$MAX_ABS_BIAS[i]) && dt$MAX_ABS_BIAS[i] > 0.05) fl <- c(fl, "CAAL_BOOT_BIAS(>0.05)")
+        out[i] <- if (length(fl) == 0L) "OK" else paste(fl, collapse = "; ")
+      }
+      out
+    }
+    caal_qa[, QA_FLAG := build_caal_flags(caal_qa)]
+    data.table::setorder(caal_qa, YEAR)
+  }
+
+  # 5. Optional Catch-Weighted Conditional Length-at-Age (CLAA) QA (`$claa_qa`)
+  claa_qa <- NULL
+  claa1 <- if (has_named && !is.null(comp$claa_single)) data.table::as.data.table(comp$claa_single) else NULL
+  if (!is.null(claa1) && nrow(claa1) > 0L) {
+    sl_cols_l <- intersect(c("YEAR", "SEX", "AGE"), names(claa1))
+    l_sl <- claa1[, .(
+      ALK_METHOD      = ALK_METHOD[1L],
+      NSAMP_AGE_CLASS = NSAMP_AGE_CLASS[1L],
+      BootESS         = BootESS[1L],
+      BootESS_MC_CV   = BootESS_MC_CV[1L],
+      SL_BIAS         = if ("BOOT_MEAN" %in% names(claa1) && !all(is.na(BOOT_MEAN))) {
+        max(abs(BOOT_MEAN - FREQ), na.rm = TRUE)
+      } else {
+        NA_real_
+      }
+    ), by = sl_cols_l]
+
+    claa_qa <- l_sl[, .(
+      ALK_METHOD          = ALK_METHOD[1L],
+      N_AGES              = .N,
+      NSAMP_CLAA          = sum(NSAMP_AGE_CLASS),
+      MEDIAN_BootESS_CLAA = stats::median(BootESS),
+      MIN_BootESS_CLAA    = min(BootESS),
+      MEAN_MC_CV          = if (all(is.na(BootESS_MC_CV))) NA_real_ else mean(BootESS_MC_CV, na.rm = TRUE),
+      MAX_ABS_BIAS        = if (all(is.na(SL_BIAS))) NA_real_ else max(SL_BIAS, na.rm = TRUE)
+    ), by = .(YEAR)]
+
+    build_claa_flags <- function(dt) {
+      n <- nrow(dt)
+      out <- character(n)
+      for (i in seq_len(n)) {
+        fl <- character(0)
+        if (!is.na(dt$ALK_METHOD[i]) && dt$ALK_METHOD[i] != "annual") {
+          fl <- c(fl, paste0("BORROWED_ALK(", dt$ALK_METHOD[i], ")"))
+        }
+        if (!is.na(dt$MEAN_MC_CV[i]) && dt$MEAN_MC_CV[i] > 0.10) fl <- c(fl, "HIGH_MC_NOISE(CV>10%)")
+        if (!is.na(dt$MAX_ABS_BIAS[i]) && dt$MAX_ABS_BIAS[i] > 0.03) fl <- c(fl, "CLAA_BOOT_BIAS(>0.03)")
+        out[i] <- if (length(fl) == 0L) "OK" else paste(fl, collapse = "; ")
+      }
+      out
+    }
+    claa_qa[, QA_FLAG := build_claa_flags(claa_qa)]
+    data.table::setorder(claa_qa, YEAR)
+  }
+
+  out_diag <- list(
+    length_qa      = length_qa,
+    gear_length_qa = gear_length_qa,
+    age_qa         = age_qa
   )
+  if (!is.null(caal_qa)) out_diag$caal_qa <- caal_qa
+  if (!is.null(claa_qa)) out_diag$claa_qa <- claa_qa
+
+  structure(out_diag, class = c("fma_diagnostics", "list"))
 }
